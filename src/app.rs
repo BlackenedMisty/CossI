@@ -2,7 +2,7 @@
 
 //! CossI application shell: explorer, editor, chat dock and settings.
 
-use crate::db::{Db, project_key};
+use crate::db::{Assistant, Db, project_key};
 use crate::editor::{self, EditorState};
 use crate::config::{self, CloseAction, Config, NotifyPolicy, SYNTAX_THEMES, ThemeChoice};
 use crate::jobs::{JobKind, Jobs};
@@ -79,6 +79,10 @@ pub struct AppModel {
     kill_at: HashMap<String, Instant>,
     pending_kill: Option<(usize, Vec<String>)>,
     runtime_tick: u8,
+    assistants: Vec<Assistant>,
+    active_assistant: Option<String>,
+    editing_assistant: Option<Assistant>,
+    allow_writes: bool,
     cursor: (usize, usize),
     rag: Option<rag::RagIndex>,
     index_job: Option<u64>,
@@ -105,6 +109,10 @@ pub struct DisplayMessage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Select {
     Theme,
+    Assistant,
+    AssistantLane,
+    AssistantTools,
+    AssistantVoiceName,
     EmbeddingLane,
     Voice,
     Syntax,
@@ -203,6 +211,22 @@ pub enum Message {
     FocusEditor,
     FocusComposer,
     FetchRuntime,
+    NewAssistant,
+    EditAssistant(String),
+    DeleteAssistant(String),
+    UseAssistant(String),
+    AssistantName(String),
+    AssistantModel(String),
+    AssistantPrompt(String),
+    AssistantSkills(String),
+    AssistantLane(usize),
+    AssistantTools(usize),
+    AssistantVoice(bool),
+    AssistantVoiceName(usize),
+    AssistantTemp(f32),
+    AssistantCtx(f32),
+    AssistantSave,
+    AssistantCancel,
     RuntimeLoaded(Vec<(usize, RunningModel)>),
     UnloadModel(usize, String),
     MarkKill(usize, String),
@@ -416,6 +440,10 @@ impl cosmic::Application for AppModel {
             kill_at: HashMap::new(),
             pending_kill: None,
             runtime_tick: 0,
+            assistants: Vec::new(),
+            active_assistant: None,
+            editing_assistant: None,
+            allow_writes: true,
             cursor: (1, 1),
             rag: None,
             index_job: None,
@@ -428,6 +456,31 @@ impl cosmic::Application for AppModel {
 
         let mut app = app;
         app.db = Db::open();
+        if let Some(db) = &app.db {
+            app.assistants = db.assistants();
+            if app.assistants.is_empty() {
+                let default = Assistant {
+                    id: "cossi".into(),
+                    name: "CossI".into(),
+                    model: if app.config.chat_model.is_empty() {
+                        "qwen3.5:4b".into()
+                    } else {
+                        app.config.chat_model.clone()
+                    },
+                    lane: app.config.chat_lane.min(2),
+                    num_ctx: 32768,
+                    temperature: 0.8,
+                    top_p: 0.9,
+                    system_prompt: String::new(),
+                    skills: String::new(),
+                    tools: "write".into(),
+                    voice: app.config.auto_speak,
+                    kokoro_voice: app.config.voice_name.clone(),
+                };
+                db.save_assistant(&default);
+                app.assistants.push(default);
+            }
+        }
         if let Some(root) = app.project.clone() {
             let key = project_key(&root);
             app.project_files = collect_files(&root);
@@ -1096,6 +1149,182 @@ impl cosmic::Application for AppModel {
                 Task::none()
             }
 
+            Message::NewAssistant => {
+                self.editing_assistant = Some(Assistant {
+                    id: format!("assistant-{}", self.assistants.len() + 1),
+                    name: "New assistant".into(),
+                    model: self.chat_model.clone().unwrap_or_else(|| "qwen3.5:4b".into()),
+                    lane: self.chat_lane,
+                    num_ctx: 32768,
+                    temperature: 0.2,
+                    top_p: 0.9,
+                    system_prompt: String::new(),
+                    skills: String::new(),
+                    tools: "read".into(),
+                    voice: false,
+                    kokoro_voice: self.config.voice_name.clone(),
+                });
+                Task::none()
+            }
+
+            Message::EditAssistant(id) => {
+                self.editing_assistant = self
+                    .assistants
+                    .iter()
+                    .find(|assistant| assistant.id == id)
+                    .cloned();
+                Task::none()
+            }
+
+            Message::DeleteAssistant(id) => {
+                if let Some(db) = &self.db {
+                    db.delete_assistant(&id);
+                }
+                self.assistants.retain(|assistant| assistant.id != id);
+                if self.active_assistant.as_deref() == Some(id.as_str()) {
+                    self.active_assistant = None;
+                }
+                if self
+                    .editing_assistant
+                    .as_ref()
+                    .is_some_and(|assistant| assistant.id == id)
+                {
+                    self.editing_assistant = None;
+                }
+                self.toast("Assistant deleted")
+            }
+
+            Message::UseAssistant(id) => {
+                self.active_assistant = Some(id.clone());
+                if let Some(assistant) = self
+                    .assistants
+                    .iter()
+                    .find(|assistant| assistant.id == id)
+                    .cloned()
+                {
+                    self.chat_lane = assistant.lane.min(2);
+                    self.chat_model = Some(assistant.model.clone());
+                    self.tools_enabled = assistant.tools != "none";
+                    self.allow_writes = assistant.tools == "write";
+                    self.persist(move |config| {
+                        config.chat_lane = assistant.lane.min(2);
+                        config.chat_model = assistant.model.clone();
+                    });
+                    if assistant.voice {
+                        self.persist(move |config| {
+                            config.voice_name = assistant.kokoro_voice.clone();
+                        });
+                    }
+                    self.toast(format!("Assistant: {}", assistant.name))
+                } else {
+                    Task::none()
+                }
+            }
+
+            Message::AssistantName(value) => {
+                if let Some(assistant) = &mut self.editing_assistant {
+                    assistant.name = value;
+                }
+                Task::none()
+            }
+
+            Message::AssistantModel(value) => {
+                if let Some(assistant) = &mut self.editing_assistant {
+                    assistant.model = value;
+                }
+                Task::none()
+            }
+
+            Message::AssistantPrompt(value) => {
+                if let Some(assistant) = &mut self.editing_assistant {
+                    assistant.system_prompt = value;
+                }
+                Task::none()
+            }
+
+            Message::AssistantSkills(value) => {
+                if let Some(assistant) = &mut self.editing_assistant {
+                    assistant.skills = value;
+                }
+                Task::none()
+            }
+
+            Message::AssistantLane(lane) => {
+                if let Some(assistant) = &mut self.editing_assistant {
+                    assistant.lane = lane.min(2);
+                }
+                Task::none()
+            }
+
+            Message::AssistantTools(index) => {
+                if let Some(assistant) = &mut self.editing_assistant {
+                    assistant.tools = match index {
+                        0 => "none",
+                        1 => "read",
+                        _ => "write",
+                    }
+                    .into();
+                }
+                Task::none()
+            }
+
+            Message::AssistantVoice(value) => {
+                if let Some(assistant) = &mut self.editing_assistant {
+                    assistant.voice = value;
+                }
+                Task::none()
+            }
+
+            Message::AssistantVoiceName(index) => {
+                let names = voice::voices();
+                if let Some(assistant) = &mut self.editing_assistant
+                    && let Some(name) = names.get(index)
+                {
+                    assistant.kokoro_voice = name.clone();
+                }
+                Task::none()
+            }
+
+            Message::AssistantTemp(value) => {
+                if let Some(assistant) = &mut self.editing_assistant {
+                    assistant.temperature = value;
+                }
+                Task::none()
+            }
+
+            Message::AssistantCtx(value) => {
+                if let Some(assistant) = &mut self.editing_assistant {
+                    assistant.num_ctx = value as u32;
+                }
+                Task::none()
+            }
+
+            Message::AssistantSave => {
+                let Some(assistant) = self.editing_assistant.clone() else {
+                    return Task::none();
+                };
+                if let Some(db) = &self.db {
+                    db.save_assistant(&assistant);
+                }
+                if let Some(existing) = self
+                    .assistants
+                    .iter_mut()
+                    .find(|existing| existing.id == assistant.id)
+                {
+                    *existing = assistant.clone();
+                } else {
+                    self.assistants.push(assistant.clone());
+                }
+                self.assistants.sort_by(|a, b| a.name.cmp(&b.name));
+                self.editing_assistant = None;
+                self.toast(format!("Saved assistant {}", assistant.name))
+            }
+
+            Message::AssistantCancel => {
+                self.editing_assistant = None;
+                Task::none()
+            }
+
             Message::FetchRuntime => {
                 let endpoints = [
                     ("gpu", self.config.gpu_endpoint.clone(), 0usize),
@@ -1621,7 +1850,8 @@ impl cosmic::Application for AppModel {
 
             Message::ChatDone => {
                 self.streaming = false;
-                if self.config.auto_speak
+                let assistant_voice = self.assistant().map(|a| a.voice).unwrap_or(false);
+                if (self.config.auto_speak || assistant_voice)
                     && let Some(last) = self
                         .messages
                         .iter()
@@ -1779,6 +2009,22 @@ impl cosmic::Application for AppModel {
                     Some(Select::Policy) => {
                         return self.update(Message::SetNotifyPolicy(index));
                     }
+                    Some(Select::Assistant) => {
+                        if let Some(assistant) = self.assistants.get(index) {
+                            let id = assistant.id.clone();
+                            return self.update(Message::UseAssistant(id));
+                        }
+                        return Task::none();
+                    }
+                    Some(Select::AssistantLane) => {
+                        return self.update(Message::AssistantLane(index));
+                    }
+                    Some(Select::AssistantTools) => {
+                        return self.update(Message::AssistantTools(index));
+                    }
+                    Some(Select::AssistantVoiceName) => {
+                        return self.update(Message::AssistantVoiceName(index));
+                    }
                     Some(Select::Voice) => {
                         let value = index;
                         self.persist(move |config| {
@@ -1882,9 +2128,22 @@ impl cosmic::Application for AppModel {
                 let Some(sender) = self.chat_tx.clone() else {
                     return self.toast("Chat service is starting — try again in a moment");
                 };
-                let Some(model) = self.chat_model.clone() else {
+                let Some(fallback_model) = self.chat_model.clone() else {
                     return self.toast("No model selected on this lane");
                 };
+
+                let (lane, model, num_ctx, temperature, top_p) =
+                    if let Some(assistant) = self.assistant() {
+                        (
+                            assistant.lane.min(2),
+                            assistant.model.clone(),
+                            assistant.num_ctx.max(4096),
+                            assistant.temperature,
+                            assistant.top_p,
+                        )
+                    } else {
+                        (self.chat_lane, fallback_model, 32768, 0.8, 0.9)
+                    };
 
                 self.composer.clear();
                 self.mention = None;
@@ -1931,17 +2190,15 @@ impl cosmic::Application for AppModel {
                 self.wire = wire.clone();
                 self.tool_rounds = 0;
 
-                let definitions = if self.tools_enabled {
-                    tools::definitions()
-                } else {
-                    Vec::new()
-                };
+                let definitions = self.tool_definitions();
 
                 let request = ChatRequest {
-                    endpoint: self.lane_endpoint(),
+                    endpoint: self.endpoint_for(lane),
                     model,
                     messages: wire,
-                    context_size: 32768,
+                    context_size: num_ctx,
+                    temperature,
+                    top_p,
                     tools: definitions,
                 };
 
@@ -2099,6 +2356,35 @@ impl AppModel {
         }
     }
 
+    fn assistant(&self) -> Option<&Assistant> {
+        let id = self.active_assistant.as_ref()?;
+        self.assistants.iter().find(|assistant| &assistant.id == id)
+    }
+
+    fn endpoint_for(&self, lane: usize) -> String {
+        match lane {
+            1 => self.config.cpu_endpoint.clone(),
+            2 => self.config.nas_endpoint.clone(),
+            _ => self.config.gpu_endpoint.clone(),
+        }
+    }
+
+    fn tool_definitions(&self) -> Vec<serde_json::Value> {
+        if !self.tools_enabled {
+            return Vec::new();
+        }
+        tools::definitions()
+            .into_iter()
+            .filter(|definition| {
+                if self.allow_writes {
+                    return true;
+                }
+                let name = definition["function"]["name"].as_str().unwrap_or("");
+                !tools::is_write_tool(name)
+            })
+            .collect()
+    }
+
     fn editor_rows(&self) -> usize {
         let line_height = (self.fs(self.config.editor_font_size) * 1.45).max(14.0);
         (((self.window_height - 200.0) / line_height).floor() as usize).clamp(8, 200)
@@ -2210,6 +2496,12 @@ impl AppModel {
             let name = call.function.name.clone();
             let args = call.function.arguments.clone();
 
+            if tools::is_write_tool(&name) && !self.allow_writes {
+                return self.finish_tool(
+                    "error: writes are disabled for this assistant".to_string(),
+                );
+            }
+
             if tools::is_write_tool(&name) {
                 let Some(root) = self.project.clone() else {
                     return self.toast("No project root for tool calls");
@@ -2265,12 +2557,25 @@ impl AppModel {
         let Some(model) = self.chat_model.clone() else {
             return Task::none();
         };
+        let (lane, num_ctx, temperature, top_p) = self
+            .assistant()
+            .map(|assistant| {
+                (
+                    assistant.lane.min(2),
+                    assistant.num_ctx.max(4096),
+                    assistant.temperature,
+                    assistant.top_p,
+                )
+            })
+            .unwrap_or((self.chat_lane, 32768, 0.8, 0.9));
         let request = ChatRequest {
-            endpoint: self.lane_endpoint(),
+            endpoint: self.endpoint_for(lane),
             model,
             messages: self.wire.clone(),
-            context_size: 32768,
-            tools: tools::definitions(),
+            context_size: num_ctx,
+            temperature,
+            top_p,
+            tools: self.tool_definitions(),
         };
         Task::perform(
             async move {
@@ -2968,9 +3273,24 @@ impl AppModel {
                     .tooltip("Collapse"),
             );
 
-        let pickers = widget::row::with_capacity(3)
+        let assistant_names: Vec<String> = self
+            .assistants
+            .iter()
+            .map(|assistant| assistant.name.clone())
+            .collect();
+        let assistant_index = self
+            .active_assistant
+            .as_ref()
+            .and_then(|id| self.assistants.iter().position(|assistant| &assistant.id == id));
+
+        let pickers = widget::row::with_capacity(4)
             .align_y(Alignment::Center)
             .spacing(6)
+            .push(self.select(
+                Select::Assistant,
+                assistant_names,
+                assistant_index.unwrap_or(0),
+            ))
             .push(self.select(
                 Select::Lane,
                 lanes,
@@ -3198,7 +3518,7 @@ impl AppModel {
         );
 
         widget::container(
-            widget::column::with_capacity(7)
+            widget::column::with_capacity(8)
                 .spacing(6)
                 .padding(10)
                 .push(header)
@@ -3475,6 +3795,151 @@ impl AppModel {
             ],
         );
 
+        let mut assistant_rows: Vec<Element<'_, Message>> = Vec::new();
+        for assistant in &self.assistants {
+            let active = self.active_assistant.as_deref() == Some(assistant.id.as_str());
+            assistant_rows.push(self.settings_row_owned(
+                assistant.name.clone(),
+                Some(format!(
+                    "{} · {} · tools {}",
+                    lane_label(assistant.lane),
+                    assistant.model,
+                    assistant.tools
+                )),
+                widget::row::with_capacity(3)
+                    .spacing(6)
+                    .push(
+                        widget::button::standard(if active { "Active" } else { "Use" })
+                            .on_press(Message::UseAssistant(assistant.id.clone())),
+                    )
+                    .push(
+                        widget::button::standard("Edit")
+                            .on_press(Message::EditAssistant(assistant.id.clone())),
+                    )
+                    .push(
+                        widget::button::destructive("Delete")
+                            .on_press(Message::DeleteAssistant(assistant.id.clone())),
+                    )
+                    .into(),
+            ));
+        }
+        assistant_rows.push(self.settings_row_owned(
+            "New assistant".to_string(),
+            Some("Name, model, parameters, skills, voice and tools".to_string()),
+            widget::button::standard("New")
+                .on_press(Message::NewAssistant)
+                .into(),
+        ));
+
+        if let Some(draft) = &self.editing_assistant {
+            let lane_index = draft.lane.min(2);
+            let tool_index = match draft.tools.as_str() {
+                "none" => 0,
+                "read" => 1,
+                _ => 2,
+            };
+            let voice_names = voice::voices();
+            let voice_index = voice_names
+                .iter()
+                .position(|name| name == &draft.kokoro_voice)
+                .unwrap_or(0);
+
+            assistant_rows.push(self.settings_row_owned(
+                "Name".to_string(),
+                None,
+                widget::text_input("Assistant name", &draft.name)
+                    .on_input(Message::AssistantName)
+                    .size(self.fs(13.0))
+                    .width(Length::Fixed(220.0))
+                    .into(),
+            ));
+            assistant_rows.push(self.settings_row_owned(
+                "Model".to_string(),
+                Some("Exact Ollama tag, e.g. qwen3.5:4b".to_string()),
+                widget::text_input("model tag", &draft.model)
+                    .on_input(Message::AssistantModel)
+                    .size(self.fs(13.0))
+                    .width(Length::Fixed(220.0))
+                    .into(),
+            ));
+            assistant_rows.push(self.settings_row_owned(
+                "Lane".to_string(),
+                None,
+                self.select(
+                    Select::AssistantLane,
+                    vec!["GPU".into(), "CPU".into(), "NAS".into()],
+                    lane_index,
+                ),
+            ));
+            assistant_rows.push(self.settings_row_owned(
+                "Tools".to_string(),
+                Some("Write tools always ask for diff approval".to_string()),
+                self.select(
+                    Select::AssistantTools,
+                    vec!["none".into(), "read".into(), "write".into()],
+                    tool_index,
+                ),
+            ));
+            assistant_rows.push(self.settings_row_owned(
+                "Context".to_string(),
+                Some(format!("{} tokens", draft.num_ctx)),
+                widget::slider(4096.0..=131072.0, draft.num_ctx as f32, Message::AssistantCtx)
+                    .into(),
+            ));
+            assistant_rows.push(self.settings_row_owned(
+                "Temperature".to_string(),
+                Some(format!("{:.2}", draft.temperature)),
+                widget::slider(0.0..=1.5, draft.temperature, Message::AssistantTemp).into(),
+            ));
+            assistant_rows.push(self.settings_row_owned(
+                "Voice".to_string(),
+                Some("Speak replies with this assistant's voice".to_string()),
+                widget::toggler(draft.voice)
+                    .on_toggle(Message::AssistantVoice)
+                    .into(),
+            ));
+            assistant_rows.push(self.settings_row_owned(
+                "Kokoro voice".to_string(),
+                None,
+                self.select(Select::AssistantVoiceName, voice_names, voice_index),
+            ));
+            assistant_rows.push(self.settings_row_owned(
+                "Skills".to_string(),
+                Some("Comma-separated skills appended to the prompt".to_string()),
+                widget::text_input("skills", &draft.skills)
+                    .on_input(Message::AssistantSkills)
+                    .size(self.fs(13.0))
+                    .width(Length::Fixed(220.0))
+                    .into(),
+            ));
+            assistant_rows.push(self.settings_row_owned(
+                "System prompt".to_string(),
+                None,
+                widget::text_input("system prompt", &draft.system_prompt)
+                    .on_input(Message::AssistantPrompt)
+                    .size(self.fs(13.0))
+                    .width(Length::Fixed(220.0))
+                    .into(),
+            ));
+            assistant_rows.push(self.settings_row_owned(
+                "Editing".to_string(),
+                Some(format!("Unsaved changes to {}", draft.name)),
+                widget::row::with_capacity(2)
+                    .spacing(6)
+                    .push(
+                        widget::button::suggested("Save")
+                            .on_press(Message::AssistantSave),
+                    )
+                    .push(
+                        widget::button::standard("Cancel")
+                            .on_press(Message::AssistantCancel),
+                    )
+                    .into(),
+            ));
+        }
+
+        let assistants_section = self.settings_section("Assistants", assistant_rows);
+
         let voice_names = self.voice_names();
         let voice_index = voice_names
             .iter()
@@ -3612,12 +4077,13 @@ impl AppModel {
             )],
         );
 
-        widget::column::with_capacity(7)
+        widget::column::with_capacity(8)
             .spacing(18)
             .padding(4)
             .push(appearance)
             .push(window_section)
             .push(notify_section)
+            .push(assistants_section)
             .push(voice_section)
             .push(retrieval_section)
             .push(runtime_section)

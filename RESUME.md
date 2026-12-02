@@ -41,7 +41,10 @@ cossi toggle                      # restore a hidden window
 
 ## Not built yet (next work)
 
-1. **Assistants wrapper** — named assistant (name, model/lane, num_ctx, temperature/top_p, system prompt, skills, tools policy, voice on/off + Kokoro voice). SQLite table + Settings page + chat header picker. Plan already agreed.
+1. ~~**Assistants wrapper**~~ — done: SQLite table, seeded "CossI", Settings → Assistants list/Use/Edit/Delete,
+   edit form (name, model tag, lane, tools none|read|write, context, temperature, voice, Kokoro voice, skills,
+   system prompt), chat-header assistant picker. Selecting an assistant applies its model/lane/params/tools/voice,
+   and write tools are disabled unless its policy is "write".
 2. **Image panel** — zoom/pan/fit, dimensions + zoom %, reusable widget (current image tab is fit-only).
 3. **Explorer file ops** — create/rename/delete.
 4. **Exec + git tools** behind the existing gate pattern (`shell.exec`, `git.add/commit`).

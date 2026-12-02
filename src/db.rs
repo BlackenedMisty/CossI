@@ -24,6 +24,20 @@ impl Db {
                  created_at TEXT NOT NULL DEFAULT (datetime('now'))
              );
              CREATE INDEX IF NOT EXISTS messages_project ON messages(project, id);
+             CREATE TABLE IF NOT EXISTS assistants (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 lane INTEGER NOT NULL DEFAULT 0,
+                 num_ctx INTEGER NOT NULL DEFAULT 32768,
+                 temperature REAL NOT NULL DEFAULT 0.2,
+                 top_p REAL NOT NULL DEFAULT 0.9,
+                 system_prompt TEXT NOT NULL DEFAULT '',
+                 skills TEXT NOT NULL DEFAULT '',
+                 tools TEXT NOT NULL DEFAULT 'read',
+                 voice INTEGER NOT NULL DEFAULT 0,
+                 kokoro_voice TEXT NOT NULL DEFAULT 'af_heart'
+             );
              CREATE TABLE IF NOT EXISTS project (
                  path TEXT PRIMARY KEY,
                  last_opened TEXT NOT NULL DEFAULT (datetime('now'))
@@ -67,6 +81,85 @@ impl Db {
              ON CONFLICT(path) DO UPDATE SET last_opened = datetime('now')",
             params![project],
         );
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Assistant {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub lane: usize,
+    pub num_ctx: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub system_prompt: String,
+    pub skills: String,
+    pub tools: String,
+    pub voice: bool,
+    pub kokoro_voice: String,
+}
+
+impl Db {
+    pub fn assistants(&self) -> Vec<Assistant> {
+        let Ok(mut statement) = self.conn.prepare(
+            "SELECT id, name, model, lane, num_ctx, temperature, top_p, system_prompt,
+                    skills, tools, voice, kokoro_voice
+             FROM assistants ORDER BY name",
+        ) else {
+            return Vec::new();
+        };
+        statement
+            .query_map([], |row| {
+                Ok(Assistant {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    model: row.get(2)?,
+                    lane: row.get::<_, i64>(3)? as usize,
+                    num_ctx: row.get::<_, i64>(4)? as u32,
+                    temperature: row.get::<_, f64>(5)? as f32,
+                    top_p: row.get::<_, f64>(6)? as f32,
+                    system_prompt: row.get(7)?,
+                    skills: row.get(8)?,
+                    tools: row.get(9)?,
+                    voice: row.get::<_, i64>(10)? != 0,
+                    kokoro_voice: row.get(11)?,
+                })
+            })
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn save_assistant(&self, assistant: &Assistant) {
+        let _ = self.conn.execute(
+            "INSERT INTO assistants
+                (id, name, model, lane, num_ctx, temperature, top_p, system_prompt,
+                 skills, tools, voice, kokoro_voice)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+             ON CONFLICT(id) DO UPDATE SET
+                name=?2, model=?3, lane=?4, num_ctx=?5, temperature=?6, top_p=?7,
+                system_prompt=?8, skills=?9, tools=?10, voice=?11, kokoro_voice=?12",
+            params![
+                assistant.id,
+                assistant.name,
+                assistant.model,
+                assistant.lane as i64,
+                assistant.num_ctx as i64,
+                assistant.temperature as f64,
+                assistant.top_p as f64,
+                assistant.system_prompt,
+                assistant.skills,
+                assistant.tools,
+                if assistant.voice { 1 } else { 0 },
+                assistant.kokoro_voice,
+            ],
+        );
+    }
+
+    pub fn delete_assistant(&self, id: &str) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM assistants WHERE id = ?1", params![id]);
     }
 }
 

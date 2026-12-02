@@ -75,6 +75,8 @@ pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
     pub context_size: u32,
+    pub temperature: f32,
+    pub top_p: f32,
     pub tools: Vec<serde_json::Value>,
 }
 
@@ -205,6 +207,8 @@ pub fn service() -> impl futures::Stream<Item = Event> + Send + 'static {
                     "think": false,
                     "options": {
                         "num_ctx": request.context_size,
+                        "temperature": request.temperature,
+                        "top_p": request.top_p,
                     },
                 });
                 if !request.tools.is_empty() {
