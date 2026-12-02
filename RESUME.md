@@ -45,8 +45,8 @@ cossi toggle                      # restore a hidden window
    edit form (name, model tag, lane, tools none|read|write, context, temperature, voice, Kokoro voice, skills,
    system prompt), chat-header assistant picker. Selecting an assistant applies its model/lane/params/tools/voice,
    and write tools are disabled unless its policy is "write".
-2. **Image panel** — zoom/pan/fit, dimensions + zoom %, reusable widget (current image tab is fit-only).
-3. **Explorer file ops** — create/rename/delete.
+2. ~~**Image panel**~~ — done: fit / 100 % / zoom in-out (10 %–800 %), scrollable at zoom, dimensions from the PNG/JPEG header.
+3. **Explorer file ops** — create/rename/delete (not done).
 4. **Exec + git tools** behind the existing gate pattern (`shell.exec`, `git.add/commit`).
 5. Editor clipboard (Ctrl+C/V/X) — needs iced clipboard or `window_clipboard`.
 6. Terminal/docs tabs, tray, packaging.

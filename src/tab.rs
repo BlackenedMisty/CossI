@@ -19,7 +19,12 @@ pub struct Doc {
 
 pub enum Tab {
     Code { doc: Doc },
-    Image { path: PathBuf, handle: cosmic::widget::image::Handle },
+    Image {
+        path: PathBuf,
+        handle: cosmic::widget::image::Handle,
+        dims: (u32, u32),
+        zoom: f32,
+    },
 }
 
 impl Tab {
@@ -75,9 +80,12 @@ impl Tab {
 pub fn load(path: &Path) -> Result<Tab, String> {
     if is_image(path) {
         let handle = cosmic::widget::image::Handle::from_path(path);
+        let dims = image::image_dimensions(path).unwrap_or((1280, 720));
         return Ok(Tab::Image {
             path: path.to_path_buf(),
             handle,
+            dims,
+            zoom: 0.0,
         });
     }
 

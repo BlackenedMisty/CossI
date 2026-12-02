@@ -18,6 +18,7 @@ i18n-embed = { version = "0.16", features = [
 ] }
 i18n-embed-fl = "0.10"
 ignore = "0.4"
+image = "0.25"
 notify = "8.2"
 notify-rust = "4.11"
 open = "5.3"

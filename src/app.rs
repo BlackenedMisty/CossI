@@ -211,6 +211,8 @@ pub enum Message {
     FocusEditor,
     FocusComposer,
     FetchRuntime,
+    ImageZoom(f32),
+    ImageFit,
     NewAssistant,
     EditAssistant(String),
     DeleteAssistant(String),
@@ -355,6 +357,7 @@ impl cosmic::Application for AppModel {
         flags: Self::Flags,
     ) -> (Self, Task<cosmic::Action<Self::Message>>) {
         core.set_header_title(String::new());
+        core.set_show_context(false);
 
         let config = config::load();
         let cfg_handle = config::handle();
@@ -802,6 +805,13 @@ impl cosmic::Application for AppModel {
         self.window_height = height;
     }
 
+    fn on_escape(&mut self) -> Task<cosmic::Action<Self::Message>> {
+        self.set_show_context(false);
+        self.editor_dialog = None;
+        self.pending_write = None;
+        Task::none()
+    }
+
     fn on_close_requested(&self, _id: window::Id) -> Option<Self::Message> {
         Some(match self.config.close_action {
             CloseAction::Background => Message::HideToBackground,
@@ -1033,6 +1043,7 @@ impl cosmic::Application for AppModel {
             Message::ActivateDoc(index) => {
                 if index < self.tabs.len() {
                     self.active = Some(index);
+                    self.set_show_context(false);
                     self.persist_tabs();
                 }
                 Task::none()
@@ -1322,6 +1333,27 @@ impl cosmic::Application for AppModel {
 
             Message::AssistantCancel => {
                 self.editing_assistant = None;
+                Task::none()
+            }
+
+            Message::ImageZoom(delta) => {
+                if let Some(index) = self.active
+                    && let Some(Tab::Image { dims, zoom, .. }) = self.tabs.get_mut(index)
+                {
+                    let base = if *zoom <= 0.0 { 1.0 } else { *zoom };
+                    let next = (base + delta).clamp(0.1, 8.0);
+                    let _ = dims;
+                    *zoom = next;
+                }
+                Task::none()
+            }
+
+            Message::ImageFit => {
+                if let Some(index) = self.active
+                    && let Some(Tab::Image { zoom, .. }) = self.tabs.get_mut(index)
+                {
+                    *zoom = 0.0;
+                }
                 Task::none()
             }
 
@@ -3105,19 +3137,73 @@ impl AppModel {
                         .into(),
                 )
             }
-            Tab::Image { handle, .. } => (
-                None,
-                widget::container(
-                    cosmic::iced::widget::image(handle.clone())
-                        .content_fit(cosmic::iced::ContentFit::Contain)
+            Tab::Image {
+                handle, dims, zoom, ..
+            } => {
+                let zoom = *zoom;
+                let toolbar = widget::row::with_capacity(4)
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .push(
+                        widget::button::standard("−")
+                            .on_press(Message::ImageZoom(-0.25)),
+                    )
+                    .push(
+                        widget::text::caption(if zoom <= 0.0 {
+                            "fit".to_string()
+                        } else {
+                            format!("{:.0}%", zoom * 100.0)
+                        })
+                        .size(self.fs(11.0)),
+                    )
+                    .push(
+                        widget::button::standard("+")
+                            .on_press(Message::ImageZoom(0.25)),
+                    )
+                    .push(
+                        widget::button::standard("Fit")
+                            .on_press(Message::ImageFit),
+                    );
+
+                let body: Element<Message> = if zoom <= 0.0 {
+                    widget::container(
+                        cosmic::iced::widget::image(handle.clone())
+                            .content_fit(cosmic::iced::ContentFit::Contain)
+                            .width(Length::Fill)
+                            .height(Length::Fill),
+                    )
+                    .padding(12)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+                } else {
+                    let width = (dims.0 as f32 * zoom).max(16.0);
+                    let height = (dims.1 as f32 * zoom).max(16.0);
+                    widget::scrollable(
+                        widget::container(
+                            cosmic::iced::widget::image(handle.clone())
+                                .content_fit(cosmic::iced::ContentFit::Fill)
+                                .width(Length::Fixed(width))
+                                .height(Length::Fixed(height)),
+                        )
+                        .padding(12),
+                    )
+                    .height(Length::Fill)
+                    .into()
+                };
+
+                (
+                    None,
+                    widget::column::with_capacity(2)
+                        .spacing(6)
+                        .padding(8)
+                        .push(toolbar)
+                        .push(body)
                         .width(Length::Fill)
-                        .height(Length::Fill),
+                        .height(Length::Fill)
+                        .into(),
                 )
-                .padding(12)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-            ),
+            }
         };
 
         let mut header = widget::row::with_capacity(3)
