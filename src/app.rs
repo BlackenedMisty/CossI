@@ -2,6 +2,7 @@
 
 //! CossI application shell: explorer, editor, chat dock and settings.
 
+use crate::db::{Db, project_key};
 use crate::config::{self, CloseAction, Config, NotifyPolicy, SYNTAX_THEMES, ThemeChoice};
 use crate::jobs::{JobKind, Jobs};
 use crate::notify;
@@ -46,6 +47,12 @@ pub struct AppModel {
     open_select: Option<Select>,
     open_menu: Option<MenuId>,
     composer: String,
+    db: Option<Db>,
+    project_files: Vec<PathBuf>,
+    attached: Vec<PathBuf>,
+    attached_selection: Option<(String, String)>,
+    mention: Option<(usize, String)>,
+    mention_sel: usize,
     resizing: Option<Side>,
     window_width: f32,
     chat_tx: Option<mpsc::Sender<ChatRequest>>,
@@ -126,6 +133,15 @@ pub enum Message {
     ToggleSelect(Select),
     PickSelect(usize),
     ToggleMenu(MenuId),
+    PickMention(usize),
+    MentionUp,
+    MentionDown,
+    MentionAccept,
+    MentionCancel,
+    AttachSelection,
+    RemoveAttach(usize),
+    ClearSelection,
+    NewChat,
     CloseMenu,
     MenuSelect(MenuAction),
     SaveDoc,
@@ -293,6 +309,12 @@ impl cosmic::Application for AppModel {
             open_select: None,
             open_menu: None,
             composer: String::new(),
+            db: None,
+            project_files: Vec::new(),
+            attached: Vec::new(),
+            attached_selection: None,
+            mention: None,
+            mention_sel: 0,
             resizing: None,
             window_width: 1440.0,
             chat_tx: None,
@@ -306,6 +328,21 @@ impl cosmic::Application for AppModel {
         };
 
         let mut app = app;
+        app.db = Db::open();
+        if let Some(root) = app.project.clone() {
+            let key = project_key(&root);
+            app.project_files = collect_files(&root);
+            if let Some(db) = &app.db {
+                db.touch_project(&key);
+                for (role, content) in db.messages(&key) {
+                    app.messages.push(DisplayMessage {
+                        role: if role == "user" { Role::User } else { Role::Assistant },
+                        items: cosmic::widget::markdown::parse(&content).collect(),
+                        content,
+                    });
+                }
+            }
+        }
         let saved = load_tabs_file();
         for path in saved.paths {
             let path = PathBuf::from(path);
@@ -468,6 +505,12 @@ impl cosmic::Application for AppModel {
             }),
             cosmic::iced::time::every(Duration::from_millis(600)).map(|_| Message::PollWatcher),
             cosmic::iced::event::listen_with(key_handler),
+            Subscription::run(ollama::service).map(|event| match event {
+                ollama::Event::Ready(tx) => Message::ChatReady(tx),
+                ollama::Event::Delta(delta) => Message::ChatDelta(delta),
+                ollama::Event::Done => Message::ChatDone,
+                ollama::Event::Error(error) => Message::ChatError(error),
+            }),
         ];
         if self.resizing.is_some() {
             subscriptions.push(cosmic::iced::event::listen_with(track_pointer));
@@ -815,7 +858,7 @@ impl cosmic::Application for AppModel {
 
             Message::ChatReady(sender) => {
                 self.chat_tx = Some(sender);
-                Task::none()
+                self.maybe_selftest()
             }
 
             Message::ChatDelta(delta) => {
@@ -830,6 +873,12 @@ impl cosmic::Application for AppModel {
 
             Message::ChatDone => {
                 self.streaming = false;
+                if let (Some(key), Some(db)) = (self.project_key(), &self.db)
+                    && let Some(last) = self.messages.last()
+                    && !last.content.trim().is_empty()
+                {
+                    db.add(&key, "assistant", &last.content);
+                }
                 if self.config.notify_ai
                     && notify::allowed(self.config.notify_policy, self.focused)
                 {
@@ -880,17 +929,7 @@ impl cosmic::Application for AppModel {
                     Err(why) => self.chat_error = Some(why),
                 }
 
-                if self.selftest
-                    && self.messages.is_empty()
-                    && self.chat_tx.is_some()
-                    && self.chat_model.is_some()
-                {
-                    self.composer =
-                        "In one short sentence, what is this Rust project?".into();
-                    return self.update(Message::SendChat);
-                }
-
-                Task::none()
+                self.maybe_selftest()
             }
 
             Message::SetLane(index) => {
@@ -972,8 +1011,94 @@ impl cosmic::Application for AppModel {
             }
 
             Message::ComposerChanged(value) => {
+                self.mention = mention_query(&value).map(|(start, query)| (start, query));
+                self.mention_sel = 0;
                 self.composer = value;
                 Task::none()
+            }
+
+            Message::MentionUp => {
+                let len = self.mention_suggestions().len();
+                if len > 0 {
+                    self.mention_sel = (self.mention_sel + len - 1) % len;
+                }
+                Task::none()
+            }
+
+            Message::MentionDown => {
+                let len = self.mention_suggestions().len();
+                if len > 0 {
+                    self.mention_sel = (self.mention_sel + 1) % len;
+                }
+                Task::none()
+            }
+
+            Message::PickMention(index) => {
+                self.mention_sel = index;
+                self.accept_mention();
+                Task::none()
+            }
+
+            Message::MentionAccept => {
+                self.accept_mention();
+                Task::none()
+            }
+
+            Message::MentionCancel => {
+                self.mention = None;
+                Task::none()
+            }
+
+            Message::AttachSelection => {
+                let selection = self
+                    .active
+                    .and_then(|index| self.tabs.get(index))
+                    .and_then(Tab::doc)
+                    .and_then(|doc| {
+                        doc.content.selection().map(|text| {
+                            (
+                                doc.path
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().to_string())
+                                    .unwrap_or_default(),
+                                text,
+                            )
+                        })
+                    });
+                match selection {
+                    Some((name, text)) if !text.trim().is_empty() => {
+                        self.attached_selection = Some((name, text));
+                        self.toast("Selection attached to the next message")
+                    }
+                    _ => self.toast("Select some text in the editor first"),
+                }
+            }
+
+            Message::RemoveAttach(index) => {
+                if index < self.attached.len() {
+                    self.attached.remove(index);
+                }
+                Task::none()
+            }
+
+            Message::ClearSelection => {
+                self.attached_selection = None;
+                Task::none()
+            }
+
+            Message::NewChat => {
+                if let Some(key) = self.project_key() {
+                    if let Some(db) = &self.db {
+                        db.clear(&key);
+                    }
+                    self.messages.clear();
+                    self.attached.clear();
+                    self.attached_selection = None;
+                    self.chat_error = None;
+                    self.toast("New conversation started")
+                } else {
+                    Task::none()
+                }
             }
 
             Message::SendChat => {
@@ -989,7 +1114,13 @@ impl cosmic::Application for AppModel {
                 };
 
                 self.composer.clear();
+                self.mention = None;
                 self.chat_error = None;
+
+                if let (Some(key), Some(db)) = (self.project_key(), &self.db) {
+                    db.add(&key, "user", &text);
+                }
+
                 self.messages.push(DisplayMessage {
                     role: Role::User,
                     content: text,
@@ -1002,7 +1133,12 @@ impl cosmic::Application for AppModel {
                 });
                 self.streaming = true;
 
-                let mut wire = vec![ChatMessage::system(self.system_prompt())];
+                let system = format!(
+                    "{}\n\n{}",
+                    self.system_prompt(),
+                    self.context_block()
+                );
+                let mut wire = vec![ChatMessage::system(system)];
                 for message in &self.messages {
                     if message.content.is_empty() {
                         continue;
@@ -1114,6 +1250,173 @@ impl AppModel {
         {
             eprintln!("failed to save config: {why}");
         }
+    }
+
+    fn maybe_selftest(&mut self) -> Task<cosmic::Action<Message>> {
+        if !self.selftest
+            || !self.messages.is_empty()
+            || self.chat_tx.is_none()
+            || self.chat_model.is_none()
+        {
+            return Task::none();
+        }
+        if let Some(path) = self
+            .project_files
+            .iter()
+            .find(|path| path.ends_with("README.md"))
+            .cloned()
+        {
+            self.attached.push(path);
+        }
+        self.composer = "Using the attached file, describe this project in one sentence.".into();
+        <Self as cosmic::Application>::update(self, Message::SendChat)
+    }
+
+    fn project_key(&self) -> Option<String> {
+        self.project.as_ref().map(project_key)
+    }
+
+    fn mention_suggestions(&self) -> Vec<PathBuf> {
+        let Some((_, query)) = &self.mention else {
+            return Vec::new();
+        };
+        let root = self.project.clone().unwrap_or_default();
+        let needle = query.to_lowercase();
+
+        let mut matches: Vec<(u8, usize, PathBuf)> = self
+            .project_files
+            .iter()
+            .filter_map(|path| {
+                let relative = path
+                    .strip_prefix(&root)
+                    .unwrap_or(path)
+                    .display()
+                    .to_string()
+                    .replace('\\', "/");
+                let lower = relative.to_lowercase();
+                if !lower.contains(&needle) {
+                    return None;
+                }
+                let rank = if needle.is_empty() {
+                    2
+                } else if lower
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .starts_with(&needle)
+                {
+                    0
+                } else if lower.starts_with(&needle) {
+                    1
+                } else {
+                    2
+                };
+                Some((rank, relative.len(), path.clone()))
+            })
+            .collect();
+
+        matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        matches.into_iter().take(8).map(|(_, _, path)| path).collect()
+    }
+
+    fn accept_mention(&mut self) {
+        let Some((start, _)) = self.mention.clone() else {
+            return;
+        };
+        let suggestions = self.mention_suggestions();
+        let Some(path) = suggestions.get(self.mention_sel).cloned() else {
+            return;
+        };
+        let root = self.project.clone().unwrap_or_default();
+        let relative = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+
+        let end = start + 1 + self.mention.as_ref().map(|(_, q)| q.len()).unwrap_or(0);
+        let end = end.min(self.composer.len());
+        let mut composer = String::new();
+        composer.push_str(&self.composer[..start]);
+        composer.push('@');
+        composer.push_str(&relative);
+        composer.push(' ');
+        composer.push_str(&self.composer[end..]);
+        self.composer = composer;
+
+        if !self.attached.contains(&path) {
+            self.attached.push(path);
+        }
+        self.mention = None;
+    }
+
+    fn context_block(&self) -> String {
+        const PER_FILE: usize = 24_000;
+        const TOTAL: usize = 72_000;
+
+        let mut out = String::new();
+        let mut budget = TOTAL;
+
+        if let Some(root) = &self.project {
+            out.push_str(&format!(
+                "Project root: {}\nTop level: ",
+                root.display()
+            ));
+            let mut names: Vec<String> = self
+                .tree
+                .as_ref()
+                .map(|tree| {
+                    tree.entries
+                        .iter()
+                        .filter(|entry| entry.depth == 0)
+                        .map(|entry| {
+                            if entry.is_dir {
+                                format!("{}/", entry.name)
+                            } else {
+                                entry.name.clone()
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.truncate(40);
+            out.push_str(&names.join(", "));
+            out.push('\n');
+        }
+
+        if let Some((name, text)) = &self.attached_selection {
+            let snippet: String = text.chars().take(PER_FILE.min(budget)).collect();
+            budget = budget.saturating_sub(snippet.len());
+            out.push_str(&format!(
+                "\nSelected text from {name}:\n```\n{snippet}\n```\n"
+            ));
+        }
+
+        for path in &self.attached {
+            if budget == 0 {
+                break;
+            }
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            let snippet: String = text.chars().take(PER_FILE.min(budget)).collect();
+            budget = budget.saturating_sub(snippet.len());
+            let relative = self
+                .project
+                .as_ref()
+                .and_then(|root| path.strip_prefix(root).ok())
+                .unwrap_or(path)
+                .display();
+            out.push_str(&format!(
+                "\nFile: {relative}\n```\n{snippet}\n```\n"
+            ));
+        }
+
+        out
+    }
+
+    fn context_tokens(&self) -> usize {
+        (self.context_block().len() + self.composer.len()) / 4
     }
 
     fn toast(&mut self, text: impl Into<String>) -> Task<cosmic::Action<Message>> {
@@ -1683,29 +1986,138 @@ impl AppModel {
             list = list.push(widget::text::caption(format!("Error: {error}")).size(self.fs(12.0)));
         }
 
-        let composer = widget::column::with_capacity(2)
+        let mut composer = widget::column::with_capacity(5)
             .spacing(6)
-            .padding(10)
-            .push(
-                widget::text_input("Message CossI…", &self.composer)
-                    .on_input(Message::ComposerChanged)
-                    .on_submit(|_| Message::SendChat)
-                    .size(self.fs(14.0))
+            .padding(10);
+
+        if !self.attached.is_empty() || self.attached_selection.is_some() {
+            let mut chips: Vec<Element<Message>> =
+                Vec::with_capacity(self.attached.len() + 2);
+
+            for (index, path) in self.attached.iter().enumerate() {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                chips.push(
+                    widget::container(
+                        widget::row::with_capacity(2)
+                            .align_y(Alignment::Center)
+                            .spacing(2)
+                            .push(widget::text(name).size(self.fs(11.0)))
+                            .push(
+                                widget::button::icon(icon::from_name("window-close-symbolic"))
+                                    .on_press(Message::RemoveAttach(index))
+                                    .tooltip("Remove"),
+                            ),
+                    )
+                    .class(cosmic::style::Container::Card)
+                    .padding([0u16, 4])
+                    .into(),
+                );
+            }
+
+            if let Some((name, text)) = &self.attached_selection {
+                chips.push(
+                    widget::container(
+                        widget::row::with_capacity(2)
+                            .align_y(Alignment::Center)
+                            .spacing(2)
+                            .push(
+                                widget::text(format!("{} · {} chars", name, text.len()))
+                                    .size(self.fs(11.0)),
+                            )
+                            .push(
+                                widget::button::icon(icon::from_name("window-close-symbolic"))
+                                    .on_press(Message::ClearSelection)
+                                    .tooltip("Remove"),
+                            ),
+                    )
+                    .class(cosmic::style::Container::Card)
+                    .padding([0u16, 4])
+                    .into(),
+                );
+            }
+
+            composer = composer.push(
+                widget::row::with_children(chips)
+                    .spacing(4)
+                    .wrap(),
+            );
+        }
+
+        let suggestions = self.mention_suggestions();
+        if self.mention.is_some() && !suggestions.is_empty() {
+            let mut panel = widget::column::with_capacity(suggestions.len())
+                .spacing(1)
+                .padding(4);
+            let root = self.project.clone().unwrap_or_default();
+
+            for (index, path) in suggestions.iter().enumerate() {
+                let relative = path
+                    .strip_prefix(&root)
+                    .unwrap_or(path)
+                    .display()
+                    .to_string();
+                panel = panel.push(
+                    widget::button::custom(widget::text(relative).size(self.fs(12.0)))
+                        .width(Length::Fill)
+                        .class(if index == self.mention_sel {
+                            cosmic::style::Button::Suggested
+                        } else {
+                            cosmic::style::Button::Text
+                        })
+                        .on_press(Message::PickMention(index)),
+                );
+            }
+
+            composer = composer.push(
+                widget::container(panel)
+                    .class(cosmic::style::Container::Card)
                     .width(Length::Fill),
-            )
-            .push(
-                widget::row::with_capacity(3)
-                    .spacing(6)
-                    .push(
-                        widget::button::icon(
-                            icon::from_name("audio-input-microphone-symbolic"),
-                        )
+            );
+        }
+
+        composer = composer.push(
+            widget::text_input("Message CossI…  (@ to attach a file)", &self.composer)
+                .on_input(Message::ComposerChanged)
+                .on_submit(|_| {
+                    if self.mention.is_some() {
+                        Message::MentionAccept
+                    } else {
+                        Message::SendChat
+                    }
+                })
+                .size(self.fs(14.0))
+                .width(Length::Fill),
+        );
+
+        composer = composer.push(
+            widget::row::with_capacity(6)
+                .align_y(Alignment::Center)
+                .spacing(6)
+                .push(
+                    widget::button::icon(icon::from_name("audio-input-microphone-symbolic"))
                         .on_press(Message::MicPressed)
                         .tooltip("Voice (M4)"),
-                    )
-                    .push(widget::space::horizontal())
-                    .push(widget::button::suggested("Send").on_press(Message::SendChat)),
-            );
+                )
+                .push(
+                    widget::button::icon(icon::from_name("mail-attachment-symbolic"))
+                        .on_press(Message::AttachSelection)
+                        .tooltip("Attach editor selection"),
+                )
+                .push(
+                    widget::button::icon(icon::from_name("edit-clear-symbolic"))
+                        .on_press(Message::NewChat)
+                        .tooltip("New conversation"),
+                )
+                .push(widget::space::horizontal())
+                .push(
+                    widget::text::caption(format!("~{} tokens", self.context_tokens()))
+                        .size(self.fs(10.0)),
+                )
+                .push(widget::button::suggested("Send").on_press(Message::SendChat)),
+        );
 
         widget::container(
             widget::column::with_capacity(7)
@@ -1985,7 +2397,12 @@ fn key_handler(
     };
 
     if !modifiers.command() {
-        return None;
+        return match key {
+            keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Message::MentionCancel),
+            keyboard::Key::Named(keyboard::key::Named::ArrowUp) => Some(Message::MentionUp),
+            keyboard::Key::Named(keyboard::key::Named::ArrowDown) => Some(Message::MentionDown),
+            _ => None,
+        };
     }
 
     match key {
@@ -2139,6 +2556,50 @@ fn load_tabs_file() -> TabsFile {
         return TabsFile::default();
     };
     serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn mention_query(text: &str) -> Option<(usize, String)> {
+    let index = text.rfind('@')?;
+    if let Some(previous) = text[..index].chars().last()
+        && !previous.is_whitespace()
+    {
+        return None;
+    }
+    let after = &text[index + 1..];
+    if after.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((index, after.to_string()))
+}
+
+fn collect_files(root: &Path) -> Vec<PathBuf> {
+    const MAX_FILES: usize = 6000;
+
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.filter_map(Result::ok) {
+            if files.len() >= MAX_FILES {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                if !crate::tree::skipped(&name) && !name.starts_with('.') {
+                    stack.push(entry.path());
+                }
+            } else if kind.is_file() {
+                files.push(entry.path());
+            }
+        }
+    }
+
+    files.sort();
+    files
 }
 
 fn short_endpoint(endpoint: &str) -> String {
