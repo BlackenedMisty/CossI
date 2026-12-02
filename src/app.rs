@@ -9,6 +9,7 @@ use crate::notify;
 use crate::rag;
 use crate::ollama::{self, ChatMessage, ChatRequest, RemoteModel, ToolCall};
 use crate::tab::{self, Tab};
+use crate::stt;
 use crate::tools;
 use crate::voice;
 use crate::tree::Tree;
@@ -73,6 +74,7 @@ pub struct AppModel {
     speaking: Option<std::process::Child>,
     tts_busy: bool,
     recording: bool,
+    recorder: Option<stt::Recorder>,
     selftest: bool,
 }
 
@@ -360,6 +362,7 @@ impl cosmic::Application for AppModel {
             speaking: None,
             tts_busy: false,
             recording: false,
+            recorder: None,
             selftest: std::env::var("COSSI_SELFTEST").is_ok(),
         };
 
@@ -1470,20 +1473,26 @@ impl cosmic::Application for AppModel {
             }
 
             Message::MicPressed => {
-                if self.recording {
-                    let _ = std::process::Command::new("stt").arg("stop").output();
-                    return self.toast("Stopping recording…");
+                if let Some(recorder) = self.recorder.take() {
+                    self.recording = false;
+                    let rate = recorder.rate();
+                    let samples = recorder.stop();
+                    return Task::perform(stt::transcribe(samples, rate), Message::Transcribed)
+                        .map(cosmic::Action::App);
                 }
 
-                if super_stt_available().is_none() {
-                    return self.toast("Super STT is not installed");
+                if !stt::available() {
+                    return self.toast("Whisper backend is not running");
                 }
 
-                self.recording = true;
-                let task = self.toast("Listening… press the mic again or pause to finish");
-                let run = Task::perform(super_stt_record(), Message::Transcribed)
-                    .map(cosmic::Action::App);
-                Task::batch([task, run])
+                match stt::Recorder::start() {
+                    Ok(recorder) => {
+                        self.recorder = Some(recorder);
+                        self.recording = true;
+                        self.toast("Listening… press the mic again to transcribe")
+                    }
+                    Err(why) => self.toast(format!("Microphone: {why}")),
+                }
             }
 
             Message::Transcribed(result) => {
@@ -3156,32 +3165,6 @@ fn collect_files(root: &Path) -> Vec<PathBuf> {
 
     files.sort();
     files
-}
-
-fn super_stt_available() -> Option<PathBuf> {
-    let path = PathBuf::from("/usr/local/bin/stt");
-    path.is_file().then_some(path)
-}
-
-async fn super_stt_record() -> Result<String, String> {
-    let output = tokio::process::Command::new("stt")
-        .args(["record", "--wait"])
-        .output()
-        .await
-        .map_err(|why| why.to_string())?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-    if !output.status.success() {
-        return Err(if stderr.is_empty() {
-            format!("exited with {}", output.status)
-        } else {
-            stderr
-        });
-    }
-
-    Ok(stdout)
 }
 
 fn short_endpoint(endpoint: &str) -> String {

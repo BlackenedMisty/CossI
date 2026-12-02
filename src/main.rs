@@ -9,6 +9,7 @@ mod notify;
 mod ollama;
 mod rag;
 mod tab;
+mod stt;
 mod tools;
 mod voice;
 mod tree;
@@ -43,6 +44,17 @@ pub enum Command {
         #[arg(long)]
         voice: Option<String>,
     },
+    /// Record from the microphone and print the transcript.
+    Listen {
+        /// Seconds to record.
+        #[arg(default_value_t = 4)]
+        seconds: u64,
+    },
+    /// Transcribe an existing WAV file through the Whisper backend.
+    Transcribe {
+        /// Path to a 16-bit PCM WAV.
+        path: std::path::PathBuf,
+    },
     /// Build the retrieval index for a project.
     Index {
         /// Project directory (defaults to the current directory).
@@ -68,6 +80,8 @@ impl std::fmt::Display for Command {
             Self::Quit => write!(f, "quit"),
             Self::Lanes => write!(f, "lanes"),
             Self::Index { .. } => write!(f, "index"),
+            Self::Transcribe { .. } => write!(f, "transcribe"),
+            Self::Listen { .. } => write!(f, "listen"),
             Self::Say { .. } => write!(f, "say"),
             Self::Ask { .. } => write!(f, "ask"),
         }
@@ -141,6 +155,41 @@ fn main() -> cosmic::iced::Result {
                         let _ = std::process::Command::new("paplay").arg(&path).spawn();
                     }
                     Err(why) => eprintln!("error: {why}"),
+                }
+                return Ok(());
+            }
+            Command::Listen { seconds } => {
+                let recorder = match stt::Recorder::start() {
+                    Ok(recorder) => recorder,
+                    Err(why) => {
+                        eprintln!("microphone: {why}");
+                        return Ok(());
+                    }
+                };
+                println!("recording {seconds}s from the default microphone…");
+                std::thread::sleep(std::time::Duration::from_secs(*seconds));
+                let rate = recorder.rate();
+                let samples = recorder.stop();
+                println!("captured {} samples at {rate} Hz", samples.len());
+                let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+                match runtime.block_on(stt::transcribe(samples, rate)) {
+                    Ok(text) => println!("transcript: {text}"),
+                    Err(why) => eprintln!("transcribe failed: {why}"),
+                }
+                return Ok(());
+            }
+            Command::Transcribe { path } => {
+                let (samples, rate) = match stt::read_wav(path) {
+                    Ok(value) => value,
+                    Err(why) => {
+                        eprintln!("wav: {why}");
+                        return Ok(());
+                    }
+                };
+                let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+                match runtime.block_on(stt::transcribe(samples, rate)) {
+                    Ok(text) => println!("transcript: {text}"),
+                    Err(why) => eprintln!("transcribe failed: {why}"),
                 }
                 return Ok(());
             }
