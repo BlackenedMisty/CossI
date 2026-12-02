@@ -69,6 +69,8 @@ pub struct AppModel {
     wire: Vec<ChatMessage>,
     tool_rounds: u8,
     tools_enabled: bool,
+    pending_tools: Option<PendingTools>,
+    pending_write: Option<tools::WritePlan>,
     rag: Option<rag::RagIndex>,
     index_job: Option<u64>,
     speaking: Option<std::process::Child>,
@@ -101,6 +103,12 @@ enum Select {
     Policy,
     Lane,
     Model,
+}
+
+struct PendingTools {
+    calls: Vec<ToolCall>,
+    results: Vec<(String, String)>,
+    index: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +179,8 @@ pub enum Message {
     ChatDelta(String),
     ChatToolCalls(Vec<ToolCall>),
     ToggleTools,
+    ApproveWrite,
+    DenyWrite,
     SetEmbeddingLane(usize),
     ToggleAutoSpeak(bool),
     SetVoiceSpeed(f32),
@@ -357,6 +367,8 @@ impl cosmic::Application for AppModel {
             wire: Vec::new(),
             tool_rounds: 0,
             tools_enabled: true,
+            pending_tools: None,
+            pending_write: None,
             rag: None,
             index_job: None,
             speaking: None,
@@ -442,6 +454,42 @@ impl cosmic::Application for AppModel {
     }
 
     fn dialog(&self) -> Option<Element<'_, Self::Message>> {
+        if let Some(plan) = &self.pending_write {
+            let name = plan
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let diff: String = plan.diff.lines().take(220).collect::<Vec<_>>().join("\n");
+            let body = if plan.reason.is_empty() {
+                "The model proposes this change. Nothing is written until you approve.".to_string()
+            } else {
+                plan.reason.clone()
+            };
+
+            return Some(
+                widget::dialog()
+                    .title(format!("Apply change to {name}?"))
+                    .body(body)
+                    .control(
+                        widget::scrollable(
+                            widget::text(diff)
+                                .font(cosmic::font::mono())
+                                .size(self.fs(11.0))
+                                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                        )
+                        .height(Length::Fixed(320.0)),
+                    )
+                    .primary_action(
+                        widget::button::suggested("Apply").on_press(Message::ApproveWrite),
+                    )
+                    .secondary_action(
+                        widget::button::destructive("Deny").on_press(Message::DenyWrite),
+                    )
+                    .into(),
+            );
+        }
+
         let pending = self.pending_close?;
 
         let (title, body) = match pending {
@@ -1049,7 +1097,7 @@ impl cosmic::Application for AppModel {
             }
 
             Message::ChatToolCalls(calls) => {
-                if !self.tools_enabled {
+                if !self.tools_enabled || self.pending_tools.is_some() {
                     return Task::none();
                 }
                 if self.tool_rounds >= 5 {
@@ -1059,66 +1107,54 @@ impl cosmic::Application for AppModel {
                 }
                 self.tool_rounds += 1;
 
-                if self
-                    .messages
-                    .last()
-                    .is_some_and(|message| {
-                        message.role == Role::Assistant
-                            && message.content.trim().is_empty()
-                    })
-                {
+                if self.messages.last().is_some_and(|message| {
+                    message.role == Role::Assistant && message.content.trim().is_empty()
+                }) {
                     self.messages.pop();
                 }
 
-                let Some(root) = self.project.clone() else {
+                if self.project.is_none() {
                     return self.toast("No project root for tool calls");
-                };
-
-                for call in &calls {
-                    let name = call.function.name.clone();
-                    let args = call.function.arguments.clone();
-                    let result = if name == "rag.search" {
-                        self.rag_search(&args)
-                    } else {
-                        tools::execute(&root, &name, &args)
-                    };
-                    let preview: String = result.lines().take(6).collect::<Vec<_>>().join("\n");
-                    self.messages.push(DisplayMessage {
-                        role: Role::Tool,
-                        content: format!("{name}\n{preview}"),
-                        items: Vec::new(),
-                    });
-                    self.wire.push(ChatMessage::assistant_tool_calls(vec![call.clone()]));
-                    self.wire.push(ChatMessage::tool_result(name, result));
                 }
 
-                self.messages.push(DisplayMessage {
-                    role: Role::Assistant,
-                    content: String::new(),
-                    items: Vec::new(),
+                self.pending_tools = Some(PendingTools {
+                    calls,
+                    results: Vec::new(),
+                    index: 0,
                 });
-                self.streaming = true;
+                self.advance_tools()
+            }
 
-                let Some(sender) = self.chat_tx.clone() else {
+            Message::ApproveWrite => {
+                let Some(plan) = self.pending_write.take() else {
                     return Task::none();
                 };
-                let Some(model) = self.chat_model.clone() else {
+                let outcome = match tools::apply(&plan) {
+                    Ok(()) => {
+                        tools::audit(&plan, true);
+                        for tab in &mut self.tabs {
+                            if tab.path() == plan.path
+                                && let Some(doc) = tab.doc_mut()
+                            {
+                                tab::reload_if_clean(doc);
+                            }
+                        }
+                        format!("applied ({} bytes written)", plan.new.len())
+                    }
+                    Err(why) => {
+                        tools::audit(&plan, false);
+                        format!("error: {why}")
+                    }
+                };
+                self.finish_tool(outcome)
+            }
+
+            Message::DenyWrite => {
+                let Some(plan) = self.pending_write.take() else {
                     return Task::none();
                 };
-                let request = ChatRequest {
-                    endpoint: self.lane_endpoint(),
-                    model,
-                    messages: self.wire.clone(),
-                    context_size: 32768,
-                    tools: tools::definitions(),
-                };
-                Task::perform(
-                    async move {
-                        let _ = sender.send(request).await;
-                    },
-                    |()| Message::Noop,
-                )
-                .map(cosmic::Action::App)
+                tools::audit(&plan, false);
+                self.finish_tool("change denied by the user".to_string())
             }
 
             Message::ChatDone => {
@@ -1687,6 +1723,111 @@ impl AppModel {
             ));
         }
         out
+    }
+
+    fn finish_tool(&mut self, result: String) -> Task<cosmic::Action<Message>> {
+        let Some(pending) = &mut self.pending_tools else {
+            return Task::none();
+        };
+        let index = pending.index;
+        let Some(call) = pending.calls.get(index).cloned() else {
+            return Task::none();
+        };
+        let name = call.function.name.clone();
+        let preview: String = result.lines().take(6).collect::<Vec<_>>().join("\n");
+        self.messages.push(DisplayMessage {
+            role: Role::Tool,
+            content: format!("{name}\n{preview}"),
+            items: Vec::new(),
+        });
+        if let Some(pending) = &mut self.pending_tools {
+            pending.results.push((name, result));
+            pending.index += 1;
+        }
+        self.advance_tools()
+    }
+
+    fn advance_tools(&mut self) -> Task<cosmic::Action<Message>> {
+        loop {
+            let Some(pending) = &self.pending_tools else {
+                return Task::none();
+            };
+            if pending.index >= pending.calls.len() {
+                break;
+            }
+            let call = pending.calls[pending.index].clone();
+            let name = call.function.name.clone();
+            let args = call.function.arguments.clone();
+
+            if tools::is_write_tool(&name) {
+                let Some(root) = self.project.clone() else {
+                    return self.toast("No project root for tool calls");
+                };
+                match tools::prepare_write(&root, &name, &args) {
+                    Ok(plan) => {
+                        self.pending_write = Some(plan);
+                        return Task::none();
+                    }
+                    Err(why) => {
+                        return self.finish_tool(format!("error: {why}"));
+                    }
+                }
+            }
+
+            let result = if name == "rag.search" {
+                self.rag_search(&args)
+            } else {
+                let Some(root) = self.project.clone() else {
+                    return self.toast("No project root for tool calls");
+                };
+                tools::execute(&root, &name, &args)
+            };
+            return self.finish_tool(result);
+        }
+
+        // All calls resolved: send the results back to the model.
+        let Some(pending) = self.pending_tools.take() else {
+            return Task::none();
+        };
+        for (index, call) in pending.calls.iter().enumerate() {
+            let name = call.function.name.clone();
+            let result = pending
+                .results
+                .get(index)
+                .map(|(_, result)| result.clone())
+                .unwrap_or_default();
+            self.wire
+                .push(ChatMessage::assistant_tool_calls(vec![call.clone()]));
+            self.wire.push(ChatMessage::tool_result(name, result));
+        }
+
+        self.messages.push(DisplayMessage {
+            role: Role::Assistant,
+            content: String::new(),
+            items: Vec::new(),
+        });
+        self.streaming = true;
+
+        let Some(sender) = self.chat_tx.clone() else {
+            return Task::none();
+        };
+        let Some(model) = self.chat_model.clone() else {
+            return Task::none();
+        };
+        let request = ChatRequest {
+            endpoint: self.lane_endpoint(),
+            model,
+            messages: self.wire.clone(),
+            context_size: 32768,
+            tools: tools::definitions(),
+        };
+        Task::perform(
+            async move {
+                let _ = sender.send(request).await;
+            },
+            |()| Message::Noop,
+        )
+        .map(cosmic::Action::App)
     }
 
     fn maybe_selftest(&mut self) -> Task<cosmic::Action<Message>> {

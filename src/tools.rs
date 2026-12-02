@@ -43,6 +43,39 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "file.write",
+                "description": "Replace a file's contents. The user reviews a diff and must approve before anything changes. Prefer file.patch for small edits.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path relative to the project root"},
+                        "content": {"type": "string", "description": "The complete new file contents"},
+                        "reason": {"type": "string", "description": "One line explaining why"}
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "file.patch",
+                "description": "Replace one exact fragment in a file. The search text must appear exactly once. The user reviews a diff and must approve.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path relative to the project root"},
+                        "search": {"type": "string", "description": "Exact text to replace; must be unique in the file"},
+                        "replace": {"type": "string", "description": "Replacement text"},
+                        "reason": {"type": "string", "description": "One line explaining why"}
+                    },
+                    "required": ["path", "search", "replace"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "rag.search",
                 "description": "Semantic search over the project index. Use it to find relevant code by meaning when you do not know the file name.",
                 "parameters": {
@@ -71,6 +104,149 @@ pub fn definitions() -> Vec<Value> {
             }
         }),
     ]
+}
+
+pub struct WritePlan {
+    pub path: PathBuf,
+    pub old: String,
+    pub new: String,
+    pub diff: String,
+    pub reason: String,
+}
+
+pub fn is_write_tool(name: &str) -> bool {
+    matches!(name, "file.write" | "file.patch")
+}
+
+const SECRET_NAMES: [&str; 4] = [".env", "id_rsa", "id_ed25519", "credentials"];
+
+/// Validate a write and build the diff that will be shown for approval.
+pub fn prepare_write(root: &Path, name: &str, args: &Value) -> Result<WritePlan, String> {
+    let relative = args.get("path").and_then(Value::as_str).unwrap_or("");
+    if relative.is_empty() {
+        return Err("path is required".into());
+    }
+
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let target = root_canon.join(relative);
+    let parent = target.parent().ok_or("path has no parent")?;
+    // The parent may not exist yet for a new file; validate the nearest
+    // existing ancestor instead, and create the rest on apply.
+    let mut ancestor = parent;
+    while !ancestor.exists() {
+        ancestor = ancestor.parent().ok_or("path is outside the project")?;
+    }
+    let ancestor_canon = ancestor
+        .canonicalize()
+        .map_err(|why| format!("{relative}: {why}"))?;
+    if !ancestor_canon.starts_with(&root_canon) {
+        return Err("path is outside the project".into());
+    }
+
+    let file_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let lower = file_name.to_lowercase();
+    if SECRET_NAMES.iter().any(|secret| lower == *secret)
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+    {
+        return Err("refusing to write to a secret-like file".into());
+    }
+    if relative.split('/').any(|part| part == ".git") {
+        return Err("refusing to write inside .git".into());
+    }
+
+    let old = std::fs::read_to_string(&target).unwrap_or_default();
+    let reason = args
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let new = match name {
+        "file.write" => args
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or("content is required")?
+            .to_string(),
+        "file.patch" => {
+            let search = args
+                .get("search")
+                .and_then(Value::as_str)
+                .ok_or("search is required")?;
+            let replace = args
+                .get("replace")
+                .and_then(Value::as_str)
+                .ok_or("replace is required")?;
+            let count = old.matches(search).count();
+            if count == 0 {
+                return Err("search text not found in the file".into());
+            }
+            if count > 1 {
+                return Err(format!(
+                    "search text appears {count} times; include more context"
+                ));
+            }
+            old.replacen(search, replace, 1)
+        }
+        other => return Err(format!("not a write tool: {other}")),
+    };
+
+    if new == old {
+        return Err("the edit would not change the file".into());
+    }
+
+    let diff = similar::TextDiff::from_lines(&old, &new)
+        .unified_diff()
+        .context_radius(3)
+        .header(&format!("a/{relative}"), &format!("b/{relative}"))
+        .to_string();
+
+    Ok(WritePlan {
+        path: target,
+        old,
+        new,
+        diff,
+        reason,
+    })
+}
+
+pub fn apply(plan: &WritePlan) -> Result<(), String> {
+    if let Some(parent) = plan.path.parent() {
+        std::fs::create_dir_all(parent).map_err(|why| why.to_string())?;
+    }
+    let temp = plan.path.with_extension("cossi-tmp");
+    std::fs::write(&temp, &plan.new).map_err(|why| why.to_string())?;
+    std::fs::rename(&temp, &plan.path).map_err(|why| why.to_string())?;
+    Ok(())
+}
+
+pub fn audit(plan: &WritePlan, approved: bool) {
+    let Some(dir) = dirs::data_dir().map(|dir| dir.join("cossi")) else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let entry = serde_json::json!({
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "path": plan.path.display().to_string(),
+        "approved": approved,
+        "reason": plan.reason,
+        "bytes_before": plan.old.len(),
+        "bytes_after": plan.new.len(),
+    });
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("audit.jsonl"))
+    {
+        let _ = writeln!(file, "{entry}");
+    }
 }
 
 pub fn execute(root: &Path, name: &str, args: &Value) -> String {
