@@ -6,6 +6,7 @@ mod i18n;
 mod jobs;
 mod notify;
 mod ollama;
+mod tab;
 mod tree;
 mod watcher;
 

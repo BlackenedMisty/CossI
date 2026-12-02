@@ -22,7 +22,8 @@ cossi ask "summarise src/main.rs" --model qwen3.5:4b --lane 0
 
 - M0 shell, settings, notifications, close-to-background — done
 - M1 explorer, live file watcher, git badges — done
-- M2 editor with tabs, syntax highlighting, Ctrl+S, external reload — done
+- M2 editor with syntax highlighting, Ctrl+S, external reload — done
+- Centre is a flat tab strip: code and image tabs, dirty indicators, Ctrl+W / Ctrl+Tab / Ctrl+1-9, close protection and restore on launch — done
 - M3 streaming chat with model/lane pickers and markdown — done
 - M4 voice (Super STT + TTS) — next
 - M5 retrieval · M6 diff gates · M7 exec/git · M8 subagents, notes, tray

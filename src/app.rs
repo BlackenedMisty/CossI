@@ -6,6 +6,7 @@ use crate::config::{self, CloseAction, Config, NotifyPolicy, SYNTAX_THEMES, Them
 use crate::jobs::{JobKind, Jobs};
 use crate::notify;
 use crate::ollama::{self, ChatMessage, ChatRequest, RemoteModel};
+use crate::tab::{self, Tab};
 use crate::tree::Tree;
 use crate::watcher::{self, FsWatcher};
 use cosmic::app::context_drawer;
@@ -21,7 +22,6 @@ use tokio::sync::mpsc;
 const APP_ICON: &[u8] =
     include_bytes!("../resources/icons/hicolor/scalable/apps/dev.nicky.CossI.svg");
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
-const MAX_EDIT_BYTES: u64 = 4 * 1024 * 1024;
 
 pub struct AppModel {
     core: cosmic::Core,
@@ -40,8 +40,9 @@ pub struct AppModel {
     tree: Option<Tree>,
     git: HashMap<PathBuf, String>,
     watcher: Option<FsWatcher>,
-    docs: Vec<Doc>,
+    tabs: Vec<Tab>,
     active: Option<usize>,
+    pending_close: Option<PendingClose>,
     composer: String,
     resizing: Option<Side>,
     window_width: f32,
@@ -67,11 +68,16 @@ pub struct DisplayMessage {
     pub items: Vec<cosmic::widget::markdown::Item>,
 }
 
-struct Doc {
-    path: PathBuf,
-    content: text_editor::Content<cosmic::Renderer>,
-    dirty: bool,
-    mtime: Option<SystemTime>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingClose {
+    Tab(usize),
+    QuitAll,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct TabsFile {
+    paths: Vec<String>,
+    active: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +106,11 @@ pub enum Message {
     EditorAction(text_editor::Action),
     SelectAll,
     CloseTab,
+    NextTab,
+    PrevTab,
+    DialogSave,
+    DialogDiscard,
+    DialogCancel,
     SaveDoc,
     CloseDoc(usize),
     ActivateDoc(usize),
@@ -248,8 +259,9 @@ impl cosmic::Application for AppModel {
             tree,
             git: HashMap::new(),
             watcher,
-            docs: Vec::new(),
+            tabs: Vec::new(),
             active: None,
+            pending_close: None,
             composer: String::new(),
             resizing: None,
             window_width: 1440.0,
@@ -262,6 +274,20 @@ impl cosmic::Application for AppModel {
             chat_error: None,
             selftest: std::env::var("COSSI_SELFTEST").is_ok(),
         };
+
+        let mut app = app;
+        let saved = load_tabs_file();
+        for path in saved.paths {
+            let path = PathBuf::from(path);
+            if path.is_file()
+                && let Ok(tab) = tab::load(&path)
+            {
+                app.tabs.push(tab);
+            }
+        }
+        if !app.tabs.is_empty() {
+            app.active = Some(saved.active.min(app.tabs.len() - 1));
+        }
 
         let mut tasks = Vec::new();
         if app.config.theme != ThemeChoice::System {
@@ -306,6 +332,45 @@ impl cosmic::Application for AppModel {
                 Message::CloseContext,
             ),
         })
+    }
+
+    fn dialog(&self) -> Option<Element<'_, Self::Message>> {
+        let pending = self.pending_close?;
+
+        let (title, body) = match pending {
+            PendingClose::Tab(index) => {
+                let name = self
+                    .tabs
+                    .get(index)
+                    .map(Tab::title)
+                    .unwrap_or_else(|| "this tab".into());
+                (
+                    format!("Save changes to {name}?"),
+                    "This tab has unsaved changes.".to_string(),
+                )
+            }
+            PendingClose::QuitAll => {
+                let dirty = self.tabs.iter().filter(|tab| tab.is_dirty()).count();
+                (
+                    format!("Save {dirty} changed tab(s)?"),
+                    "Quitting will discard unsaved changes.".to_string(),
+                )
+            }
+        };
+
+        Some(
+            widget::dialog()
+                .title(title)
+                .body(body)
+                .primary_action(widget::button::suggested("Save").on_press(Message::DialogSave))
+                .secondary_action(
+                    widget::button::destructive("Discard").on_press(Message::DialogDiscard),
+                )
+                .tertiary_action(
+                    widget::button::standard("Cancel").on_press(Message::DialogCancel),
+                )
+                .into(),
+        )
     }
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
@@ -364,22 +429,7 @@ impl cosmic::Application for AppModel {
                 _ => Message::Noop,
             }),
             cosmic::iced::time::every(Duration::from_millis(600)).map(|_| Message::PollWatcher),
-            keyboard::listen().filter_map(|event| match event {
-                keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Character(character),
-                    modifiers,
-                    ..
-                } if modifiers.command() && character.as_str() == "s" => {
-                    Some(Message::SaveDoc)
-                }
-                _ => None,
-            }),
-            Subscription::run(ollama::service).map(|event| match event {
-                ollama::Event::Ready(tx) => Message::ChatReady(tx),
-                ollama::Event::Delta(delta) => Message::ChatDelta(delta),
-                ollama::Event::Done => Message::ChatDone,
-                ollama::Event::Error(error) => Message::ChatError(error),
-            }),
+            cosmic::iced::event::listen_with(key_handler),
         ];
         if self.resizing.is_some() {
             subscriptions.push(cosmic::iced::event::listen_with(track_pointer));
@@ -562,21 +612,23 @@ impl cosmic::Application for AppModel {
             }
 
             Message::OpenFile(path) => {
-                if let Some(index) = self.docs.iter().position(|doc| doc.path == path) {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.path() == path) {
                     self.active = Some(index);
                     if let Some(tree) = &mut self.tree {
                         tree.select(path);
                     }
+                    self.persist_tabs();
                     return Task::none();
                 }
 
-                match load_doc(&path) {
-                    Ok(doc) => {
-                        self.docs.push(doc);
-                        self.active = Some(self.docs.len() - 1);
+                match tab::load(&path) {
+                    Ok(tab) => {
+                        self.tabs.push(tab);
+                        self.active = Some(self.tabs.len() - 1);
                         if let Some(tree) = &mut self.tree {
                             tree.select(path);
                         }
+                        self.persist_tabs();
                         Task::none()
                     }
                     Err(why) => self.toast(format!("Cannot open file: {why}")),
@@ -587,7 +639,10 @@ impl cosmic::Application for AppModel {
 
             Message::EditorAction(action) => {
                 if let Some(index) = self.active
-                    && let Some(doc) = self.docs.get_mut(index)
+                    && let Some(doc) = self
+                        .tabs
+                        .get_mut(index)
+                        .and_then(Tab::doc_mut)
                 {
                     if action.is_edit() {
                         doc.dirty = true;
@@ -601,7 +656,10 @@ impl cosmic::Application for AppModel {
 
             Message::SelectAll => {
                 if let Some(index) = self.active
-                    && let Some(doc) = self.docs.get_mut(index)
+                    && let Some(doc) = self
+                        .tabs
+                        .get_mut(index)
+                        .and_then(Tab::doc_mut)
                 {
                     doc.content.perform(text_editor::Action::SelectAll);
                 }
@@ -616,27 +674,72 @@ impl cosmic::Application for AppModel {
             }
 
             Message::CloseDoc(index) => {
-                if index < self.docs.len() {
-                    self.docs.remove(index);
-                    self.active = match self.active {
-                        Some(active) if active > index => Some(active - 1),
-                        Some(active) if active == index => {
-                            if self.docs.is_empty() {
-                                None
-                            } else {
-                                Some(active.min(self.docs.len() - 1))
-                            }
-                        }
-                        other => other,
-                    };
+                if index >= self.tabs.len() {
+                    return Task::none();
                 }
+                if self.tabs[index].is_dirty() {
+                    self.pending_close = Some(PendingClose::Tab(index));
+                    return Task::none();
+                }
+                self.close_tab(index);
                 Task::none()
             }
 
             Message::ActivateDoc(index) => {
-                if index < self.docs.len() {
+                if index < self.tabs.len() {
                     self.active = Some(index);
+                    self.persist_tabs();
                 }
+                Task::none()
+            }
+
+            Message::NextTab | Message::PrevTab => {
+                if self.tabs.is_empty() {
+                    return Task::none();
+                }
+                let current = self.active.unwrap_or(0);
+                let len = self.tabs.len();
+                let next = if matches!(message, Message::NextTab) {
+                    (current + 1) % len
+                } else {
+                    (current + len - 1) % len
+                };
+                self.active = Some(next);
+                self.persist_tabs();
+                Task::none()
+            }
+
+            Message::DialogSave => {
+                match self.pending_close.take() {
+                    Some(PendingClose::Tab(index)) => {
+                        if self.save_tab(index) {
+                            self.close_tab(index);
+                        }
+                    }
+                    Some(PendingClose::QuitAll) => {
+                        for index in 0..self.tabs.len() {
+                            if self.tabs[index].is_dirty() {
+                                let _ = self.save_tab(index);
+                            }
+                        }
+                        std::process::exit(0);
+                    }
+                    None => {}
+                }
+                Task::none()
+            }
+
+            Message::DialogDiscard => {
+                match self.pending_close.take() {
+                    Some(PendingClose::Tab(index)) => self.close_tab(index),
+                    Some(PendingClose::QuitAll) => std::process::exit(0),
+                    None => {}
+                }
+                Task::none()
+            }
+
+            Message::DialogCancel => {
+                self.pending_close = None;
                 Task::none()
             }
 
@@ -906,7 +1009,12 @@ impl cosmic::Application for AppModel {
             }
 
             Message::Quit => {
-                std::process::exit(0);
+                if self.tabs.iter().any(Tab::is_dirty) {
+                    self.pending_close = Some(PendingClose::QuitAll);
+                    Task::none()
+                } else {
+                    std::process::exit(0);
+                }
             }
         }
     }
@@ -942,50 +1050,80 @@ impl AppModel {
     }
 
     fn reload_clean_docs(&mut self) {
-        for doc in &mut self.docs {
-            if doc.dirty {
-                continue;
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.doc_mut() {
+                tab::reload_if_clean(doc);
             }
-            let Ok(meta) = std::fs::metadata(&doc.path) else {
-                continue;
-            };
-            let mtime = meta.modified().ok();
-            if mtime == doc.mtime {
-                continue;
+        }
+    }
+
+    fn save_tab(&mut self, index: usize) -> bool {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return false;
+        };
+        let Some(doc) = tab.doc_mut() else {
+            return true;
+        };
+        let name = doc
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        match tab::save(doc) {
+            Ok(()) => {
+                self.toast(format!("Saved {name}"));
+                true
             }
-            if meta.len() > MAX_EDIT_BYTES {
-                continue;
-            }
-            if let Ok(text) = std::fs::read_to_string(&doc.path) {
-                doc.content = text_editor::Content::<cosmic::Renderer>::with_text(&text);
-                doc.mtime = mtime;
+            Err(why) => {
+                self.toast(format!("Save failed: {why}"));
+                false
             }
         }
     }
 
     fn save_active(&mut self) -> Task<cosmic::Action<Message>> {
-        let Some(index) = self.active else {
-            return Task::none();
-        };
-        let Some(doc) = self.docs.get_mut(index) else {
-            return Task::none();
-        };
+        if let Some(index) = self.active {
+            let _ = self.save_tab(index);
+        }
+        Task::none()
+    }
 
-        match std::fs::write(&doc.path, doc.content.text()) {
-            Ok(()) => {
-                doc.dirty = false;
-                doc.mtime = std::fs::metadata(&doc.path)
-                    .ok()
-                    .and_then(|meta| meta.modified().ok());
-                let name = doc
-                    .path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                self.jobs.prune();
-                self.toast(format!("Saved {name}"))
+    fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        self.active = match self.active {
+            Some(active) if active > index => Some(active - 1),
+            Some(active) if active == index => {
+                if self.tabs.is_empty() {
+                    None
+                } else {
+                    Some(active.min(self.tabs.len() - 1))
+                }
             }
-            Err(why) => self.toast(format!("Save failed: {why}")),
+            other => other,
+        };
+        self.persist_tabs();
+    }
+
+    fn persist_tabs(&self) {
+        let file = TabsFile {
+            paths: self
+                .tabs
+                .iter()
+                .map(|tab| tab.path().display().to_string())
+                .collect(),
+            active: self.active.unwrap_or(0),
+        };
+        let Some(dir) = dirs::data_dir().map(|dir| dir.join("cossi")) else {
+            return;
+        };
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&file) {
+            let _ = std::fs::write(dir.join("tabs.json"), json);
         }
     }
 
@@ -1132,14 +1270,7 @@ impl AppModel {
     }
 
     fn center_pane(&self) -> Element<'_, Message> {
-        let Some(index) = self.active else {
-            return widget::container(self.welcome_pane())
-                .class(cosmic::style::Container::Background)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
-        };
-        let Some(doc) = self.docs.get(index) else {
+        let Some(tab) = self.active.and_then(|index| self.tabs.get(index)) else {
             return widget::container(self.welcome_pane())
                 .class(cosmic::style::Container::Background)
                 .width(Length::Fill)
@@ -1148,39 +1279,68 @@ impl AppModel {
         };
 
         let tab_bar = self.tab_bar();
-        let header = widget::row::with_capacity(3)
+
+        let (header_right, body): (Option<Element<Message>>, Element<Message>) = match tab {
+            Tab::Code { doc } => {
+                let token = doc
+                    .path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or("txt");
+                let theme = config::syntax_theme(&self.config.syntax_theme, self.is_dark());
+
+                let editor = cosmic::iced::widget::TextEditor::new(&doc.content)
+                    .on_action(Message::EditorAction)
+                    .font(cosmic::font::mono())
+                    .size(self.fs(self.config.editor_font_size))
+                    .highlight(token, theme)
+                    .height(Length::Fill)
+                    .padding(12);
+
+                (
+                    Some(
+                        widget::button::icon(icon::from_name("document-save-symbolic"))
+                            .on_press(Message::SaveDoc)
+                            .tooltip("Save (Ctrl+S)")
+                            .into(),
+                    ),
+                    editor.into(),
+                )
+            }
+            Tab::Image { handle, .. } => (
+                None,
+                widget::container(
+                    cosmic::iced::widget::image(handle.clone())
+                        .content_fit(cosmic::iced::ContentFit::Contain)
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .padding(12)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            ),
+        };
+
+        let mut header = widget::row::with_capacity(3)
             .align_y(Alignment::Center)
             .spacing(8)
             .padding([6, 12])
-            .push(widget::text::caption(doc.path.display().to_string()).size(self.fs(12.0)))
-            .push(widget::space::horizontal())
             .push(
-                widget::button::icon(icon::from_name("document-save-symbolic"))
-                    .on_press(Message::SaveDoc)
-                    .tooltip("Save (Ctrl+S)"),
-            );
+                widget::text::caption(tab.tooltip()).size(self.fs(12.0)),
+            )
+            .push(widget::space::horizontal());
 
-        let token = doc
-            .path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or("txt");
-        let theme = config::syntax_theme(&self.config.syntax_theme, self.is_dark());
-
-        let editor = cosmic::iced::widget::TextEditor::new(&doc.content)
-            .on_action(Message::EditorAction)
-            .font(cosmic::font::mono())
-            .size(self.fs(self.config.editor_font_size))
-            .highlight(token, theme)
-            .height(Length::Fill)
-            .padding(12);
+        if let Some(control) = header_right {
+            header = header.push(control);
+        }
 
         widget::container(
             widget::column::with_capacity(4)
                 .push(tab_bar)
                 .push(widget::divider::horizontal::light())
                 .push(header)
-                .push(editor),
+                .push(body),
         )
         .class(cosmic::style::Container::Background)
         .width(Length::Fill)
@@ -1189,24 +1349,25 @@ impl AppModel {
     }
 
     fn tab_bar(&self) -> Element<'_, Message> {
-        let mut row = widget::row::with_capacity(self.docs.len() + 1)
+        let mut row = widget::row::with_capacity(self.tabs.len() + 1)
             .spacing(2)
             .padding([4, 6]);
 
-        for (index, doc) in self.docs.iter().enumerate() {
-            let name = doc
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let label = if doc.dirty {
-                format!("{name} •")
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let label = if tab.is_dirty() {
+                format!("{} •", tab.title())
             } else {
-                name
+                tab.title()
             };
 
             let active = self.active == Some(index);
-            let tab = widget::button::custom(widget::text(label).size(self.fs(12.0)))
+            let content = widget::row::with_capacity(2)
+                .align_y(Alignment::Center)
+                .spacing(4)
+                .push(widget::icon(icon::from_name(tab.icon()).into()).size(self.fs(13.0) as u16))
+                .push(widget::text(label).size(self.fs(12.0)));
+
+            let button = widget::button::custom(content)
                 .on_press(Message::ActivateDoc(index))
                 .class(if active {
                     cosmic::style::Button::Suggested
@@ -1214,10 +1375,10 @@ impl AppModel {
                     cosmic::style::Button::Text
                 });
 
-            row = row.push(tab).push(
+            row = row.push(button).push(
                 widget::button::icon(icon::from_name("window-close-symbolic"))
                     .on_press(Message::CloseDoc(index))
-                    .tooltip("Close"),
+                    .tooltip("Close (Ctrl+W)"),
             );
         }
 
@@ -1431,8 +1592,8 @@ impl AppModel {
     fn status_bar(&self) -> Element<'_, Message> {
         let path = self
             .active
-            .and_then(|index| self.docs.get(index))
-            .map(|doc| doc.path.display().to_string())
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.path().display().to_string())
             .or_else(|| self.project.as_ref().map(|path| path.display().to_string()))
             .unwrap_or_else(|| "No project".to_string());
 
@@ -1653,6 +1814,43 @@ impl AppModel {
     }
 }
 
+/// Keyboard shortcuts that must work even while the editor has focus.
+fn key_handler(
+    event: cosmic::iced::Event,
+    _status: cosmic::iced::event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    use cosmic::iced::keyboard;
+
+    let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key, modifiers, ..
+    }) = event
+    else {
+        return None;
+    };
+
+    if !modifiers.command() {
+        return None;
+    }
+
+    match key {
+        keyboard::Key::Character(character) => match character.as_str() {
+            "s" => Some(Message::SaveDoc),
+            "w" => Some(Message::CloseTab),
+            other => {
+                let digit = other.chars().next()?.to_digit(10)?;
+                (1..=9).contains(&digit).then_some(Message::ActivateDoc(digit as usize - 1))
+            }
+        },
+        keyboard::Key::Named(keyboard::key::Named::Tab) => Some(if modifiers.shift() {
+            Message::PrevTab
+        } else {
+            Message::NextTab
+        }),
+        _ => None,
+    }
+}
+
 /// Pointer tracking used while a panel divider is being dragged.
 fn track_pointer(
     event: cosmic::iced::Event,
@@ -1774,6 +1972,20 @@ fn tree_row<'a>(
         .into()
 }
 
+fn tabs_json_path() -> Option<PathBuf> {
+    dirs::data_dir().map(|dir| dir.join("cossi").join("tabs.json"))
+}
+
+fn load_tabs_file() -> TabsFile {
+    let Some(path) = tabs_json_path() else {
+        return TabsFile::default();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return TabsFile::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
 fn short_endpoint(endpoint: &str) -> String {
     endpoint
         .trim_start_matches("http://")
@@ -1831,23 +2043,3 @@ fn markdown_element<'a>(
     element.map(Message::OpenLink)
 }
 
-fn load_doc(path: &Path) -> Result<Doc, String> {
-    let meta = std::fs::metadata(path).map_err(|why| format!("{why}"))?;
-    if meta.len() > MAX_EDIT_BYTES {
-        return Err(format!(
-            "{:.1} MB is larger than the {:.0} MB editing limit",
-            meta.len() as f64 / 1_048_576.0,
-            MAX_EDIT_BYTES as f64 / 1_048_576.0
-        ));
-    }
-
-    let text = std::fs::read_to_string(path)
-        .map_err(|why| format!("binary or unreadable ({why})"))?;
-
-    Ok(Doc {
-        path: path.to_path_buf(),
-        content: text_editor::Content::<cosmic::Renderer>::with_text(&text),
-        dirty: false,
-        mtime: meta.modified().ok(),
-    })
-}
