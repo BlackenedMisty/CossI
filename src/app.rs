@@ -43,6 +43,8 @@ pub struct AppModel {
     docs: Vec<Doc>,
     active: Option<usize>,
     composer: String,
+    resizing: Option<Side>,
+    window_width: f32,
     chat_tx: Option<mpsc::Sender<ChatRequest>>,
     messages: Vec<DisplayMessage>,
     lane_models: Vec<Vec<RemoteModel>>,
@@ -116,8 +118,18 @@ pub enum Message {
     MicPressed,
     HideToBackground,
     OpenLink(String),
+    BeginResize(Side),
+    Resizing(f32),
+    EndResize,
+    ResetWidth(Side),
     Quit,
     Noop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +251,8 @@ impl cosmic::Application for AppModel {
             docs: Vec::new(),
             active: None,
             composer: String::new(),
+            resizing: None,
+            window_width: 1440.0,
             chat_tx: None,
             messages: Vec::new(),
             lane_models: vec![Vec::new(), Vec::new(), Vec::new()],
@@ -322,12 +336,22 @@ impl cosmic::Application for AppModel {
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
-        let body = widget::row::with_capacity(3)
+        let mut body = widget::row::with_capacity(5)
             .push(self.explorer_pane())
-            .push(self.center_pane())
-            .push(self.chat_pane())
             .width(Length::Fill)
             .height(Length::Fill);
+
+        if self.left_open {
+            body = body.push(resize_handle(Side::Left, self.is_dark()));
+        }
+
+        body = body.push(self.center_pane());
+
+        if self.right_open {
+            body = body.push(resize_handle(Side::Right, self.is_dark()));
+        }
+
+        body = body.push(self.chat_pane());
 
         widget::toaster(&self.toasts, body)
     }
@@ -357,7 +381,15 @@ impl cosmic::Application for AppModel {
                 ollama::Event::Error(error) => Message::ChatError(error),
             }),
         ];
+        if self.resizing.is_some() {
+            subscriptions.push(cosmic::iced::event::listen_with(track_pointer));
+        }
+
         Subscription::batch(subscriptions)
+    }
+
+    fn on_window_resize(&mut self, _id: window::Id, width: f32, _height: f32) {
+        self.window_width = width;
     }
 
     fn on_close_requested(&self, _id: window::Id) -> Option<Self::Message> {
@@ -813,6 +845,57 @@ impl cosmic::Application for AppModel {
 
             Message::MicPressed => {
                 self.toast("Voice arrives in M4 — Super STT daemon is running")
+            }
+
+            Message::BeginResize(side) => {
+                self.resizing = Some(side);
+                Task::none()
+            }
+
+            Message::Resizing(x) => {
+                let Some(side) = self.resizing else {
+                    return Task::none();
+                };
+                let min_center = 380.0;
+                match side {
+                    Side::Left => {
+                        let max =
+                            (self.window_width - self.right_width - min_center).max(180.0);
+                        self.left_width = x.clamp(180.0, max.min(620.0));
+                    }
+                    Side::Right => {
+                        let max =
+                            (self.window_width - self.left_width - min_center).max(240.0);
+                        self.right_width =
+                            (self.window_width - x).clamp(240.0, max.min(760.0));
+                    }
+                }
+                Task::none()
+            }
+
+            Message::ResetWidth(side) => {
+                match side {
+                    Side::Left => self.left_width = 280.0,
+                    Side::Right => self.right_width = 380.0,
+                }
+                let left = self.left_width;
+                let right = self.right_width;
+                self.persist(move |config| {
+                    config.left_width = left;
+                    config.right_width = right;
+                });
+                Task::none()
+            }
+
+            Message::EndResize => {
+                self.resizing = None;
+                let left = self.left_width;
+                let right = self.right_width;
+                self.persist(move |config| {
+                    config.left_width = left;
+                    config.right_width = right;
+                });
+                Task::none()
             }
 
             Message::HideToBackground => self.minimize(),
@@ -1568,6 +1651,45 @@ impl AppModel {
             .push(about_section)
             .into()
     }
+}
+
+/// Pointer tracking used while a panel divider is being dragged.
+fn track_pointer(
+    event: cosmic::iced::Event,
+    _status: cosmic::iced::event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    use cosmic::iced::mouse;
+
+    match event {
+        cosmic::iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            Some(Message::Resizing(position.x))
+        }
+        cosmic::iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+            Some(Message::EndResize)
+        }
+        _ => None,
+    }
+}
+
+/// A thin draggable divider between panels.
+fn resize_handle(side: Side, _dark: bool) -> Element<'static, Message> {
+    use cosmic::iced::mouse;
+
+    let bar = widget::container(widget::divider::vertical::default())
+        .width(Length::Fixed(1.0))
+        .height(Length::Fill);
+
+    let hit_area = widget::container(bar)
+        .width(Length::Fixed(7.0))
+        .height(Length::Fill)
+        .align_x(Alignment::Center);
+
+    widget::mouse_area(hit_area)
+        .interaction(mouse::Interaction::ResizingHorizontally)
+        .on_press(Message::BeginResize(side))
+        .on_double_press(Message::ResetWidth(side))
+        .into()
 }
 
 fn git_letter(code: &str) -> &'static str {
