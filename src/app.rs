@@ -71,6 +71,8 @@ pub struct AppModel {
     tools_enabled: bool,
     pending_tools: Option<PendingTools>,
     pending_write: Option<tools::WritePlan>,
+    editor_dialog: Option<EditorDialog>,
+    cursor: (usize, usize),
     rag: Option<rag::RagIndex>,
     index_job: Option<u64>,
     speaking: Option<std::process::Child>,
@@ -109,6 +111,15 @@ struct PendingTools {
     calls: Vec<ToolCall>,
     results: Vec<(String, String)>,
     index: usize,
+}
+
+enum EditorDialog {
+    GoToLine { input: String },
+    Find {
+        find: String,
+        replace: String,
+        status: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +191,15 @@ pub enum Message {
     ChatToolCalls(Vec<ToolCall>),
     ToggleTools,
     ApproveWrite,
+    OpenGoToLine,
+    OpenFind,
+    DialogGoToChanged(String),
+    DialogFindChanged(String),
+    DialogReplaceChanged(String),
+    DialogGoToSubmit,
+    DialogReplaceAll,
+    DialogReplaceOne,
+    DialogEditorClose,
     DenyWrite,
     SetEmbeddingLane(usize),
     ToggleAutoSpeak(bool),
@@ -226,6 +246,8 @@ pub enum MenuAction {
     ThemeLight,
     Settings,
     IndexProject,
+    FindReplace,
+    GoToLine,
     About,
     Repository,
     Quit,
@@ -244,6 +266,8 @@ impl MenuAction {
             Self::ThemeLight => Message::SetTheme(2),
             Self::Settings => Message::OpenSettings,
             Self::IndexProject => Message::IndexProject,
+            Self::FindReplace => Message::OpenFind,
+            Self::GoToLine => Message::OpenGoToLine,
             Self::About => Message::OpenAbout,
             Self::Repository => Message::OpenLink(REPOSITORY.to_string()),
             Self::Quit => Message::Quit,
@@ -369,6 +393,8 @@ impl cosmic::Application for AppModel {
             tools_enabled: true,
             pending_tools: None,
             pending_write: None,
+            editor_dialog: None,
+            cursor: (1, 1),
             rag: None,
             index_job: None,
             speaking: None,
@@ -454,6 +480,67 @@ impl cosmic::Application for AppModel {
     }
 
     fn dialog(&self) -> Option<Element<'_, Self::Message>> {
+        if let Some(dialog) = &self.editor_dialog {
+            return Some(match dialog {
+                EditorDialog::GoToLine { input } => widget::dialog()
+                    .title("Go to line")
+                    .body("Line number")
+                    .control(
+                        widget::text_input("e.g. 120", input)
+                            .on_input(Message::DialogGoToChanged)
+                            .on_submit(|_| Message::DialogGoToSubmit)
+                            .size(self.fs(14.0)),
+                    )
+                    .primary_action(
+                        widget::button::suggested("Go").on_press(Message::DialogGoToSubmit),
+                    )
+                    .tertiary_action(
+                        widget::button::standard("Cancel")
+                            .on_press(Message::DialogEditorClose),
+                    )
+                    .into(),
+                EditorDialog::Find {
+                    find,
+                    replace,
+                    status,
+                } => {
+                    let mut body = widget::column::with_capacity(3).spacing(8);
+                    body = body
+                        .push(
+                            widget::text_input("Find", find)
+                                .on_input(Message::DialogFindChanged)
+                                .size(self.fs(14.0)),
+                        )
+                        .push(
+                            widget::text_input("Replace with", replace)
+                                .on_input(Message::DialogReplaceChanged)
+                                .size(self.fs(14.0)),
+                        );
+                    if let Some(status) = status {
+                        body = body.push(
+                            widget::text::caption(status.clone()).size(self.fs(12.0)),
+                        );
+                    }
+                    widget::dialog()
+                        .title("Find and replace")
+                        .control(body)
+                        .primary_action(
+                            widget::button::suggested("Replace all")
+                                .on_press(Message::DialogReplaceAll),
+                        )
+                        .secondary_action(
+                            widget::button::standard("Replace one")
+                                .on_press(Message::DialogReplaceOne),
+                        )
+                        .tertiary_action(
+                            widget::button::standard("Close")
+                                .on_press(Message::DialogEditorClose),
+                        )
+                        .into()
+                }
+            });
+        }
+
         if let Some(plan) = &self.pending_write {
             let name = plan
                 .path
@@ -818,6 +905,8 @@ impl cosmic::Application for AppModel {
                         doc.dirty = true;
                     }
                     doc.content.perform(action);
+                    let cursor = doc.content.cursor();
+                    self.cursor = (cursor.position.line + 1, cursor.position.column + 1);
                 }
                 Task::none()
             }
@@ -947,6 +1036,121 @@ impl cosmic::Application for AppModel {
 
             Message::GitStatus(status) => {
                 self.git = status;
+                Task::none()
+            }
+
+            Message::OpenGoToLine => {
+                self.editor_dialog = Some(EditorDialog::GoToLine {
+                    input: String::new(),
+                });
+                Task::none()
+            }
+
+            Message::OpenFind => {
+                self.editor_dialog = Some(EditorDialog::Find {
+                    find: String::new(),
+                    replace: String::new(),
+                    status: None,
+                });
+                Task::none()
+            }
+
+            Message::DialogGoToChanged(value) => {
+                if let Some(EditorDialog::GoToLine { input }) = &mut self.editor_dialog {
+                    *input = value;
+                }
+                Task::none()
+            }
+
+            Message::DialogFindChanged(value) => {
+                if let Some(EditorDialog::Find { find, .. }) = &mut self.editor_dialog {
+                    *find = value;
+                }
+                Task::none()
+            }
+
+            Message::DialogReplaceChanged(value) => {
+                if let Some(EditorDialog::Find { replace, .. }) = &mut self.editor_dialog {
+                    *replace = value;
+                }
+                Task::none()
+            }
+
+            Message::DialogEditorClose => {
+                self.editor_dialog = None;
+                Task::none()
+            }
+
+            Message::DialogGoToSubmit => {
+                let Some(EditorDialog::GoToLine { input }) = &self.editor_dialog else {
+                    return Task::none();
+                };
+                let Ok(line) = input.trim().parse::<usize>() else {
+                    if let Some(EditorDialog::GoToLine { input }) = &mut self.editor_dialog {
+                        let value = input.clone();
+                        *input = value;
+                    }
+                    return self.toast("Enter a line number");
+                };
+                let Some(index) = self.active else {
+                    return Task::none();
+                };
+                let Some(doc) = self.tabs.get_mut(index).and_then(Tab::doc_mut) else {
+                    return Task::none();
+                };
+                let total = doc.content.text().lines().count().max(1);
+                let target = line.clamp(1, total);
+                doc.content
+                    .perform(text_editor::Action::Move(text_editor::Motion::DocumentStart));
+                for _ in 1..target {
+                    doc.content
+                        .perform(text_editor::Action::Move(text_editor::Motion::Down));
+                }
+                self.cursor = (target, 1);
+                self.editor_dialog = None;
+                Task::none()
+            }
+
+            Message::DialogReplaceAll | Message::DialogReplaceOne => {
+                let Some(EditorDialog::Find { find, replace, .. }) = &self.editor_dialog else {
+                    return Task::none();
+                };
+                let find = find.clone();
+                let replace = replace.clone();
+                if find.is_empty() {
+                    return self.toast("Type something to find");
+                }
+                let Some(index) = self.active else {
+                    return Task::none();
+                };
+                let Some(doc) = self.tabs.get_mut(index).and_then(Tab::doc_mut) else {
+                    return Task::none();
+                };
+
+                let text = doc.content.text();
+                let count = text.matches(&find).count();
+                if count == 0 {
+                    if let Some(EditorDialog::Find { status, .. }) = &mut self.editor_dialog {
+                        *status = Some("No matches".into());
+                    }
+                    return Task::none();
+                }
+
+                if matches!(message, Message::DialogReplaceAll) {
+                    let updated = text.replace(&find, &replace);
+                    doc.content =
+                        text_editor::Content::<cosmic::Renderer>::with_text(&updated);
+                    doc.dirty = true;
+                } else {
+                    let updated = text.replacen(&find, &replace, 1);
+                    doc.content =
+                        text_editor::Content::<cosmic::Renderer>::with_text(&updated);
+                    doc.dirty = true;
+                }
+
+                if let Some(EditorDialog::Find { status, .. }) = &mut self.editor_dialog {
+                    *status = Some(format!("{count} match(es)"));
+                }
                 Task::none()
             }
 
@@ -2192,6 +2396,9 @@ impl AppModel {
             MenuId::Edit => vec![
                 MenuEntry::Action("Save", MenuAction::Save),
                 MenuEntry::Action("Select all", MenuAction::SelectAll),
+                MenuEntry::Divider,
+                MenuEntry::Action("Find and replace", MenuAction::FindReplace),
+                MenuEntry::Action("Go to line", MenuAction::GoToLine),
             ],
             MenuId::View => vec![
                 MenuEntry::Action("Explorer", MenuAction::ToggleExplorer),
@@ -2816,6 +3023,13 @@ impl AppModel {
                 .push(widget::space::horizontal())
                 .push(widget::text::caption(changes).size(self.fs(12.0)))
                 .push(
+                    widget::text::caption(format!(
+                        "Ln {}, Col {}",
+                        self.cursor.0, self.cursor.1
+                    ))
+                    .size(self.fs(12.0)),
+                )
+                .push(
                     widget::text::caption(match &self.rag {
                         Some(index) => format!("index: {} chunks", index.chunks.len()),
                         None => "index: none".to_string(),
@@ -3115,6 +3329,8 @@ fn key_handler(
         keyboard::Key::Character(character) => match character.as_str() {
             "s" => Some(Message::SaveDoc),
             "w" => Some(Message::CloseTab),
+            "f" => Some(Message::OpenFind),
+            "g" => Some(Message::OpenGoToLine),
             other => {
                 let digit = other.chars().next()?.to_digit(10)?;
                 (1..=9).contains(&digit).then_some(Message::ActivateDoc(digit as usize - 1))
