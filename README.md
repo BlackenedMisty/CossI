@@ -26,6 +26,7 @@ cossi ask "summarise src/main.rs" --model qwen3.5:4b --lane 0
 - Centre is a flat tab strip: code and image tabs, dirty indicators, Ctrl+W / Ctrl+Tab / Ctrl+1-9, close protection and restore on launch — done
 - M3 streaming chat with model/lane pickers and markdown — done
 - Grounded chat: per-project history in SQLite, project tree + attached files in the prompt, `@` file autocomplete, attach editor selection, new conversation — done
+- Read tools with native tool calling (`file.read`, `dir.list`, `search.text`), path containment, 5-round cap, tool cards in chat, toggle in the chat header — done
 - M4 voice (Super STT + TTS) — next
 - M5 retrieval · M6 diff gates · M7 exec/git · M8 subagents, notes, tray
 

@@ -6,8 +6,9 @@ use crate::db::{Db, project_key};
 use crate::config::{self, CloseAction, Config, NotifyPolicy, SYNTAX_THEMES, ThemeChoice};
 use crate::jobs::{JobKind, Jobs};
 use crate::notify;
-use crate::ollama::{self, ChatMessage, ChatRequest, RemoteModel};
+use crate::ollama::{self, ChatMessage, ChatRequest, RemoteModel, ToolCall};
 use crate::tab::{self, Tab};
+use crate::tools;
 use crate::tree::Tree;
 use crate::watcher::{self, FsWatcher};
 use cosmic::app::context_drawer;
@@ -62,6 +63,9 @@ pub struct AppModel {
     chat_model: Option<String>,
     streaming: bool,
     chat_error: Option<String>,
+    wire: Vec<ChatMessage>,
+    tool_rounds: u8,
+    tools_enabled: bool,
     selftest: bool,
 }
 
@@ -69,6 +73,7 @@ pub struct AppModel {
 pub enum Role {
     User,
     Assistant,
+    Tool,
 }
 
 pub struct DisplayMessage {
@@ -153,6 +158,8 @@ pub enum Message {
     SendChat,
     ChatReady(mpsc::Sender<ChatRequest>),
     ChatDelta(String),
+    ChatToolCalls(Vec<ToolCall>),
+    ToggleTools,
     ChatDone,
     ChatError(String),
     FetchModels,
@@ -324,6 +331,9 @@ impl cosmic::Application for AppModel {
             chat_model,
             streaming: false,
             chat_error: None,
+            wire: Vec::new(),
+            tool_rounds: 0,
+            tools_enabled: true,
             selftest: std::env::var("COSSI_SELFTEST").is_ok(),
         };
 
@@ -508,6 +518,7 @@ impl cosmic::Application for AppModel {
             Subscription::run(ollama::service).map(|event| match event {
                 ollama::Event::Ready(tx) => Message::ChatReady(tx),
                 ollama::Event::Delta(delta) => Message::ChatDelta(delta),
+                ollama::Event::ToolCalls(calls) => Message::ChatToolCalls(calls),
                 ollama::Event::Done => Message::ChatDone,
                 ollama::Event::Error(error) => Message::ChatError(error),
             }),
@@ -871,6 +882,84 @@ impl cosmic::Application for AppModel {
                 Task::none()
             }
 
+            Message::ToggleTools => {
+                self.tools_enabled = !self.tools_enabled;
+                self.toast(if self.tools_enabled {
+                    "Read tools enabled — the model can inspect the project"
+                } else {
+                    "Read tools disabled"
+                })
+            }
+
+            Message::ChatToolCalls(calls) => {
+                if !self.tools_enabled {
+                    return Task::none();
+                }
+                if self.tool_rounds >= 5 {
+                    self.streaming = false;
+                    self.chat_error = Some("Stopped after 5 tool rounds".into());
+                    return self.toast("Tool loop limit reached");
+                }
+                self.tool_rounds += 1;
+
+                if self
+                    .messages
+                    .last()
+                    .is_some_and(|message| {
+                        message.role == Role::Assistant
+                            && message.content.trim().is_empty()
+                    })
+                {
+                    self.messages.pop();
+                }
+
+                let Some(root) = self.project.clone() else {
+                    return self.toast("No project root for tool calls");
+                };
+
+                for call in &calls {
+                    let name = call.function.name.clone();
+                    let args = call.function.arguments.clone();
+                    let result = tools::execute(&root, &name, &args);
+                    let preview: String = result.lines().take(6).collect::<Vec<_>>().join("\n");
+                    self.messages.push(DisplayMessage {
+                        role: Role::Tool,
+                        content: format!("{name}\n{preview}"),
+                        items: Vec::new(),
+                    });
+                    self.wire.push(ChatMessage::assistant_tool_calls(vec![call.clone()]));
+                    self.wire.push(ChatMessage::tool_result(name, result));
+                }
+
+                self.messages.push(DisplayMessage {
+                    role: Role::Assistant,
+                    content: String::new(),
+                    items: Vec::new(),
+                });
+                self.streaming = true;
+
+                let Some(sender) = self.chat_tx.clone() else {
+                    return Task::none();
+                };
+                let Some(model) = self.chat_model.clone() else {
+                    return Task::none();
+                };
+                let request = ChatRequest {
+                    endpoint: self.lane_endpoint(),
+                    model,
+                    messages: self.wire.clone(),
+                    context_size: 32768,
+                    tools: tools::definitions(),
+                };
+                Task::perform(
+                    async move {
+                        let _ = sender.send(request).await;
+                    },
+                    |()| Message::Noop,
+                )
+                .map(cosmic::Action::App)
+            }
+
             Message::ChatDone => {
                 self.streaming = false;
                 if let (Some(key), Some(db)) = (self.project_key(), &self.db)
@@ -1140,23 +1229,36 @@ impl cosmic::Application for AppModel {
                 );
                 let mut wire = vec![ChatMessage::system(system)];
                 for message in &self.messages {
-                    if message.content.is_empty() {
+                    if message.content.is_empty() || message.role == Role::Tool {
                         continue;
                     }
                     wire.push(ChatMessage {
                         role: match message.role {
                             Role::User => "user".into(),
                             Role::Assistant => "assistant".into(),
+                            Role::Tool => "tool".into(),
                         },
                         content: message.content.clone(),
+                        tool_calls: None,
+                        tool_name: None,
                     });
                 }
+
+                self.wire = wire.clone();
+                self.tool_rounds = 0;
+
+                let definitions = if self.tools_enabled {
+                    tools::definitions()
+                } else {
+                    Vec::new()
+                };
 
                 let request = ChatRequest {
                     endpoint: self.lane_endpoint(),
                     model,
                     messages: wire,
                     context_size: 32768,
+                    tools: definitions,
                 };
 
                 Task::perform(
@@ -1260,15 +1362,19 @@ impl AppModel {
         {
             return Task::none();
         }
-        if let Some(path) = self
-            .project_files
-            .iter()
-            .find(|path| path.ends_with("README.md"))
-            .cloned()
+        let custom = std::env::var("COSSI_SELFTEST_PROMPT").ok();
+        if custom.is_none()
+            && let Some(path) = self
+                .project_files
+                .iter()
+                .find(|path| path.ends_with("README.md"))
+                .cloned()
         {
             self.attached.push(path);
         }
-        self.composer = "Using the attached file, describe this project in one sentence.".into();
+        self.composer = custom.unwrap_or_else(|| {
+            "Using the attached file, describe this project in one sentence.".to_string()
+        });
         <Self as cosmic::Application>::update(self, Message::SendChat)
     }
 
@@ -1950,6 +2056,16 @@ impl AppModel {
                 widget::button::icon(icon::from_name("view-refresh-symbolic"))
                     .on_press(Message::FetchModels)
                     .tooltip("Refresh models"),
+            )
+            .push(
+                widget::button::icon(icon::from_name("system-run-symbolic"))
+                    .on_press(Message::ToggleTools)
+                    .tooltip("Read tools")
+                    .class(if self.tools_enabled {
+                        cosmic::style::Button::Suggested
+                    } else {
+                        cosmic::style::Button::Text
+                    }),
             );
 
         let mut list = widget::column::with_capacity(self.messages.len() + 2)
@@ -2618,7 +2734,26 @@ fn message_bubble<'a>(
     let role = match message.role {
         Role::User => "You",
         Role::Assistant => "CossI",
+        Role::Tool => "tool",
     };
+
+    if message.role == Role::Tool {
+        return widget::container(
+            widget::column::with_capacity(2)
+                .spacing(2)
+                .push(widget::text::caption("tool").size(caption_size * 0.9))
+                .push(
+                    widget::text(message.content.clone())
+                        .font(cosmic::font::mono())
+                        .size(caption_size * 0.95)
+                        .wrapping(cosmic::iced::widget::text::Wrapping::Word),
+                ),
+        )
+        .class(cosmic::style::Container::Primary)
+        .padding([6, 8])
+        .width(Length::Fill)
+        .into();
+    }
 
     let content: Element<'a, Message> = match message.role {
         Role::Assistant if !message.items.is_empty() => {

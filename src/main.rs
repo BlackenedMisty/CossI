@@ -8,6 +8,7 @@ mod jobs;
 mod notify;
 mod ollama;
 mod tab;
+mod tools;
 mod tree;
 mod watcher;
 

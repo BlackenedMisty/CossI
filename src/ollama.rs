@@ -8,10 +8,27 @@ use std::fmt;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolFunction {
+    pub name: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub function: ToolFunction,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ChatMessage {
     pub role: String,
+    #[serde(default)]
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
 }
 
 impl ChatMessage {
@@ -19,6 +36,8 @@ impl ChatMessage {
         Self {
             role: "user".into(),
             content: content.into(),
+            tool_calls: None,
+            tool_name: None,
         }
     }
 
@@ -26,6 +45,8 @@ impl ChatMessage {
         Self {
             role: "assistant".into(),
             content: content.into(),
+            tool_calls: None,
+            tool_name: None,
         }
     }
 
@@ -33,6 +54,26 @@ impl ChatMessage {
         Self {
             role: "system".into(),
             content: content.into(),
+            tool_calls: None,
+            tool_name: None,
+        }
+    }
+
+    pub fn assistant_tool_calls(calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls: Some(calls),
+            tool_name: None,
+        }
+    }
+
+    pub fn tool_result(name: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".into(),
+            content: content.into(),
+            tool_calls: None,
+            tool_name: Some(name.into()),
         }
     }
 }
@@ -43,12 +84,14 @@ pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
     pub context_size: u32,
+    pub tools: Vec<serde_json::Value>,
 }
 
 #[derive(Debug)]
 pub enum Event {
     Ready(mpsc::Sender<ChatRequest>),
     Delta(String),
+    ToolCalls(Vec<ToolCall>),
     Done,
     Error(String),
 }
@@ -164,7 +207,7 @@ pub fn service() -> impl futures::Stream<Item = Event> + Send + 'static {
             let client = reqwest::Client::new();
 
             while let Some(request) = rx.recv().await {
-                let body = serde_json::json!({
+                let mut body = serde_json::json!({
                     "model": request.model,
                     "messages": request.messages,
                     "stream": true,
@@ -173,6 +216,9 @@ pub fn service() -> impl futures::Stream<Item = Event> + Send + 'static {
                         "num_ctx": request.context_size,
                     },
                 });
+                if !request.tools.is_empty() {
+                    body["tools"] = serde_json::Value::Array(request.tools);
+                }
 
                 let url = format!("{}/api/chat", request.endpoint.trim_end_matches('/'));
 
@@ -220,6 +266,16 @@ pub fn service() -> impl futures::Stream<Item = Event> + Send + 'static {
                         {
                             let _ = output.send(Event::Error(error.to_string())).await;
                             continue;
+                        }
+
+                        if let Some(calls) = value
+                            .get("message")
+                            .and_then(|message| message.get("tool_calls"))
+                            .and_then(|calls| {
+                                serde_json::from_value::<Vec<ToolCall>>(calls.clone()).ok()
+                            })
+                        {
+                            let _ = output.send(Event::ToolCalls(calls)).await;
                         }
 
                         if let Some(delta) = value
