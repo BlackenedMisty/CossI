@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=CossI
+Comment=Cosmic AI coding workbench for local models
+Type=Application
+Icon=dev.nicky.CossI
+Exec=cossi %F
+Terminal=false
+StartupNotify=true
+StartupWMClass=dev.nicky.CossI
+Categories=COSMIC;Development;
+Keywords=COSMIC;AI;coding;editor;ollama;
+MimeType=inode/directory;

@@ -1,0 +1,1537 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! CossI application shell: explorer, editor, chat dock and settings.
+
+use crate::config::{self, CloseAction, Config, NotifyPolicy, SYNTAX_THEMES, ThemeChoice};
+use crate::jobs::{JobKind, Jobs};
+use crate::notify;
+use crate::ollama::{self, ChatMessage, ChatRequest, RemoteModel};
+use crate::tree::Tree;
+use crate::watcher::{self, FsWatcher};
+use cosmic::app::context_drawer;
+use cosmic::cosmic_config::CosmicConfigEntry;
+use cosmic::iced::{Alignment, Length, Subscription, keyboard, window};
+use cosmic::prelude::*;
+use cosmic::widget::{self, Toast, about::About, icon, text_editor, toaster};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+use tokio::sync::mpsc;
+
+const APP_ICON: &[u8] =
+    include_bytes!("../resources/icons/hicolor/scalable/apps/dev.nicky.CossI.svg");
+const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+const MAX_EDIT_BYTES: u64 = 4 * 1024 * 1024;
+
+pub struct AppModel {
+    core: cosmic::Core,
+    about: About,
+    context_page: ContextPage,
+    config: Config,
+    cfg_handle: Option<cosmic::cosmic_config::Config>,
+    toasts: toaster::Toasts<Message>,
+    jobs: Jobs,
+    focused: bool,
+    left_open: bool,
+    right_open: bool,
+    left_width: f32,
+    right_width: f32,
+    project: Option<PathBuf>,
+    tree: Option<Tree>,
+    git: HashMap<PathBuf, String>,
+    watcher: Option<FsWatcher>,
+    docs: Vec<Doc>,
+    active: Option<usize>,
+    composer: String,
+    chat_tx: Option<mpsc::Sender<ChatRequest>>,
+    messages: Vec<DisplayMessage>,
+    lane_models: Vec<Vec<RemoteModel>>,
+    chat_lane: usize,
+    chat_model: Option<String>,
+    streaming: bool,
+    chat_error: Option<String>,
+    selftest: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+pub struct DisplayMessage {
+    pub role: Role,
+    pub content: String,
+    pub items: Vec<cosmic::widget::markdown::Item>,
+}
+
+struct Doc {
+    path: PathBuf,
+    content: text_editor::Content<cosmic::Renderer>,
+    dirty: bool,
+    mtime: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    ToggleExplorer,
+    ToggleChat,
+    OpenSettings,
+    OpenAbout,
+    CloseContext,
+    SetTheme(usize),
+    SetUiScale(f32),
+    SetCloseAction(usize),
+    SetNotifyPolicy(usize),
+    ToggleNotifyAi(bool),
+    ToggleNotifyJobs(bool),
+    SetEditorFont(f32),
+    SetChatFont(f32),
+    SetSyntaxTheme(usize),
+    TestNotification,
+    TestJobDone,
+    ToastClosed(toaster::ToastId),
+    WindowFocus(bool),
+    ToggleDir(PathBuf),
+    OpenFile(PathBuf),
+    ReloadProject,
+    EditorAction(text_editor::Action),
+    SaveDoc,
+    CloseDoc(usize),
+    ActivateDoc(usize),
+    PollWatcher,
+    GitStatus(HashMap<PathBuf, String>),
+    ComposerChanged(String),
+    SendChat,
+    ChatReady(mpsc::Sender<ChatRequest>),
+    ChatDelta(String),
+    ChatDone,
+    ChatError(String),
+    FetchModels,
+    ModelsLoaded(usize, Result<Vec<RemoteModel>, String>),
+    SetLane(usize),
+    SetModel(usize),
+    MicPressed,
+    HideToBackground,
+    OpenLink(String),
+    Quit,
+    Noop,
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum ContextPage {
+    #[default]
+    Settings,
+    About,
+}
+
+impl cosmic::Application for AppModel {
+    type Executor = cosmic::executor::Default;
+    type Flags = crate::Args;
+    type Message = Message;
+
+    const APP_ID: &'static str = config::APP_ID;
+
+    fn core(&self) -> &cosmic::Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut cosmic::Core {
+        &mut self.core
+    }
+
+    fn init(
+        mut core: cosmic::Core,
+        flags: Self::Flags,
+    ) -> (Self, Task<cosmic::Action<Self::Message>>) {
+        core.set_header_title("CossI".to_string());
+
+        let config = config::load();
+        let cfg_handle = config::handle();
+
+        let project = flags
+            .path
+            .clone()
+            .filter(|path| path.is_dir())
+            .or_else(|| {
+                let last = PathBuf::from(&config.last_project);
+                last.is_dir().then_some(last)
+            })
+            .or_else(|| std::env::current_dir().ok().filter(|path| path.is_dir()));
+
+        let tree = project.as_ref().map(|root| Tree::load(root.clone()));
+        let watcher = project.as_ref().and_then(|root| watcher::spawn(root.clone()));
+
+        let about = About::default()
+            .name("CossI")
+            .icon(widget::icon::from_svg_bytes(APP_ICON))
+            .version(env!("CARGO_PKG_VERSION"))
+            .links([("Repository".to_string(), REPOSITORY.to_string())])
+            .license("MPL-2.0");
+
+        let left_open = config.left_open;
+        let right_open = config.right_open;
+        let left_width = config.left_width;
+        let right_width = config.right_width;
+        let chat_lane = config.chat_lane.min(2);
+        let chat_model = if config.chat_model.is_empty() {
+            None
+        } else {
+            Some(config.chat_model.clone())
+        };
+
+        let app = Self {
+            core,
+            about,
+            context_page: ContextPage::default(),
+            config,
+            cfg_handle,
+            toasts: toaster::Toasts::new(Message::ToastClosed),
+            jobs: Jobs::new(),
+            focused: true,
+            left_open,
+            right_open,
+            left_width,
+            right_width,
+            project: project.clone(),
+            tree,
+            git: HashMap::new(),
+            watcher,
+            docs: Vec::new(),
+            active: None,
+            composer: String::new(),
+            chat_tx: None,
+            messages: Vec::new(),
+            lane_models: vec![Vec::new(), Vec::new(), Vec::new()],
+            chat_lane,
+            chat_model,
+            streaming: false,
+            chat_error: None,
+            selftest: std::env::var("COSSI_SELFTEST").is_ok(),
+        };
+
+        let mut tasks = Vec::new();
+        if app.config.theme != ThemeChoice::System {
+            let theme = app.config.theme.resolve(app.core.system_theme());
+            tasks.push(cosmic::command::set_theme::<Message>(theme));
+        }
+        let endpoint = app.lane_endpoint();
+        let lane = app.chat_lane;
+        tasks.push(
+            Task::perform(ollama::list_models(endpoint), move |result| {
+                Message::ModelsLoaded(lane, result)
+            })
+            .map(cosmic::Action::App),
+        );
+
+        if let Some(root) = project {
+            tasks.push(
+                Task::perform(watcher::git_status(root), Message::GitStatus)
+                    .map(cosmic::Action::App),
+            );
+        }
+
+        (app, Task::batch(tasks))
+    }
+
+    fn context_drawer(&self) -> Option<context_drawer::ContextDrawer<'_, Self::Message>> {
+        if !self.core.window.show_context {
+            return None;
+        }
+
+        Some(match self.context_page {
+            ContextPage::About => context_drawer::about(
+                &self.about,
+                |url| Message::OpenLink(url.to_string()),
+                Message::CloseContext,
+            ),
+            ContextPage::Settings => context_drawer::context_drawer(
+                widget::column::with_capacity(2)
+                    .spacing(10)
+                    .push(widget::text::title3("Settings"))
+                    .push(widget::scrollable(self.settings_view())),
+                Message::CloseContext,
+            ),
+        })
+    }
+
+    fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
+        let mut header = widget::row::with_capacity(3)
+            .align_y(Alignment::Center)
+            .spacing(8)
+            .push(widget::icon(widget::icon::from_svg_bytes(APP_ICON)).size(22))
+            .push(widget::text::title4("CossI"));
+
+        if let Some(project) = &self.project {
+            let name = project
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| project.display().to_string());
+            header = header.push(
+                widget::container(widget::text::caption(name))
+                    .class(cosmic::style::Container::Card)
+                    .padding([2u16, 8]),
+            );
+        }
+
+        vec![header.into()]
+    }
+
+    fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
+        vec![
+            widget::button::icon(icon::from_name("sidebar-show-symbolic"))
+                .on_press(Message::ToggleExplorer)
+                .tooltip("Toggle explorer")
+                .into(),
+            widget::button::icon(icon::from_name("preferences-system-symbolic"))
+                .on_press(Message::OpenSettings)
+                .tooltip("Settings")
+                .into(),
+        ]
+    }
+
+    fn footer(&self) -> Option<Element<'_, Self::Message>> {
+        Some(self.status_bar())
+    }
+
+    fn view(&self) -> Element<'_, Self::Message> {
+        let body = widget::row::with_capacity(3)
+            .push(self.explorer_pane())
+            .push(self.center_pane())
+            .push(self.chat_pane())
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        widget::toaster(&self.toasts, body)
+    }
+
+    fn subscription(&self) -> Subscription<Self::Message> {
+        let mut subscriptions = vec![
+            window::events().map(|(_id, event)| match event {
+                window::Event::Focused => Message::WindowFocus(true),
+                window::Event::Unfocused => Message::WindowFocus(false),
+                _ => Message::Noop,
+            }),
+            cosmic::iced::time::every(Duration::from_millis(600)).map(|_| Message::PollWatcher),
+            keyboard::listen().filter_map(|event| match event {
+                keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Character(character),
+                    modifiers,
+                    ..
+                } if modifiers.command() && character.as_str() == "s" => {
+                    Some(Message::SaveDoc)
+                }
+                _ => None,
+            }),
+            Subscription::run(ollama::service).map(|event| match event {
+                ollama::Event::Ready(tx) => Message::ChatReady(tx),
+                ollama::Event::Delta(delta) => Message::ChatDelta(delta),
+                ollama::Event::Done => Message::ChatDone,
+                ollama::Event::Error(error) => Message::ChatError(error),
+            }),
+        ];
+        Subscription::batch(subscriptions)
+    }
+
+    fn on_close_requested(&self, _id: window::Id) -> Option<Self::Message> {
+        Some(match self.config.close_action {
+            CloseAction::Background => Message::HideToBackground,
+            CloseAction::Quit => Message::Quit,
+        })
+    }
+
+    fn system_theme_update(
+        &mut self,
+        _keys: &[&'static str],
+        _new_theme: &cosmic::cosmic_theme::Theme,
+    ) -> Task<cosmic::Action<Self::Message>> {
+        if self.config.theme == ThemeChoice::System {
+            return cosmic::command::set_theme::<Message>(ThemeChoice::System
+                .resolve(self.core.system_theme()));
+        }
+        Task::none()
+    }
+
+    fn system_theme_mode_update(
+        &mut self,
+        _keys: &[&'static str],
+        _new_theme: &cosmic::cosmic_theme::ThemeMode,
+    ) -> Task<cosmic::Action<Self::Message>> {
+        if self.config.theme == ThemeChoice::System {
+            return cosmic::command::set_theme::<Message>(ThemeChoice::System
+                .resolve(self.core.system_theme()));
+        }
+        Task::none()
+    }
+
+    fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
+        match message {
+            Message::Noop => Task::none(),
+
+            Message::ToggleExplorer => {
+                self.left_open = !self.left_open;
+                let open = self.left_open;
+                self.persist(move |config| config.left_open = open);
+                Task::none()
+            }
+
+            Message::ToggleChat => {
+                self.right_open = !self.right_open;
+                let open = self.right_open;
+                self.persist(move |config| config.right_open = open);
+                Task::none()
+            }
+
+            Message::OpenSettings => {
+                self.context_page = ContextPage::Settings;
+                self.set_show_context(true);
+                Task::none()
+            }
+
+            Message::OpenAbout => {
+                self.context_page = ContextPage::About;
+                self.set_show_context(true);
+                Task::none()
+            }
+
+            Message::CloseContext => {
+                self.set_show_context(false);
+                Task::none()
+            }
+
+            Message::SetTheme(index) => {
+                let choice = ThemeChoice::from_index(index);
+                self.persist(|config| config.theme = choice);
+                cosmic::command::set_theme::<Message>(choice.resolve(self.core.system_theme()))
+            }
+
+            Message::SetUiScale(scale) => {
+                let scale = scale.clamp(0.8, 1.4);
+                self.persist(|config| config.ui_scale = scale);
+                cosmic::command::set_scaling_factor::<Message>(scale)
+            }
+
+            Message::SetCloseAction(index) => {
+                let action = CloseAction::from_index(index);
+                self.persist(|config| config.close_action = action);
+                Task::none()
+            }
+
+            Message::SetNotifyPolicy(index) => {
+                let policy = NotifyPolicy::from_index(index);
+                self.persist(|config| config.notify_policy = policy);
+                Task::none()
+            }
+
+            Message::ToggleNotifyAi(value) => {
+                self.persist(|config| config.notify_ai = value);
+                Task::none()
+            }
+
+            Message::ToggleNotifyJobs(value) => {
+                self.persist(|config| config.notify_jobs = value);
+                Task::none()
+            }
+
+            Message::SetEditorFont(size) => {
+                let size = size.clamp(10.0, 28.0);
+                self.persist(|config| config.editor_font_size = size);
+                Task::none()
+            }
+
+            Message::SetChatFont(size) => {
+                let size = size.clamp(10.0, 24.0);
+                self.persist(|config| config.chat_font_size = size);
+                Task::none()
+            }
+
+            Message::SetSyntaxTheme(index) => {
+                let theme = SYNTAX_THEMES
+                    .get(index)
+                    .copied()
+                    .unwrap_or(SYNTAX_THEMES[0])
+                    .to_string();
+                self.persist(|config| config.syntax_theme = theme);
+                Task::none()
+            }
+
+            Message::TestNotification => {
+                self.jobs.start(JobKind::Other, "Test notification");
+                let task = self.toast("Test job started — this will notify when it finishes");
+                let finish = Task::perform(
+                    async {
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                    },
+                    |()| Message::TestJobDone,
+                )
+                .map(cosmic::Action::App);
+                Task::batch([task, finish])
+            }
+
+            Message::TestJobDone => {
+                if let Some(job) = self.jobs.running().last().cloned() {
+                    self.jobs.finish(job.id, "Completed");
+                }
+                self.jobs.prune();
+                if self.config.notify_jobs
+                    && notify::allowed(self.config.notify_policy, self.focused)
+                {
+                    notify::send(
+                        "CossI — job complete",
+                        "Test notification finished successfully",
+                        false,
+                    );
+                }
+                self.toast("Test job complete — notifications are working")
+            }
+
+            Message::ToastClosed(id) => {
+                self.toasts.remove(id);
+                Task::none()
+            }
+
+            Message::WindowFocus(focused) => {
+                self.focused = focused;
+                Task::none()
+            }
+
+            Message::ToggleDir(path) => {
+                if let Some(tree) = &mut self.tree {
+                    tree.toggle(&path);
+                }
+                Task::none()
+            }
+
+            Message::OpenFile(path) => {
+                if let Some(index) = self.docs.iter().position(|doc| doc.path == path) {
+                    self.active = Some(index);
+                    if let Some(tree) = &mut self.tree {
+                        tree.select(path);
+                    }
+                    return Task::none();
+                }
+
+                match load_doc(&path) {
+                    Ok(doc) => {
+                        self.docs.push(doc);
+                        self.active = Some(self.docs.len() - 1);
+                        if let Some(tree) = &mut self.tree {
+                            tree.select(path);
+                        }
+                        Task::none()
+                    }
+                    Err(why) => self.toast(format!("Cannot open file: {why}")),
+                }
+            }
+
+            Message::ReloadProject => self.reload_project(),
+
+            Message::EditorAction(action) => {
+                if let Some(index) = self.active
+                    && let Some(doc) = self.docs.get_mut(index)
+                {
+                    if action.is_edit() {
+                        doc.dirty = true;
+                    }
+                    doc.content.perform(action);
+                }
+                Task::none()
+            }
+
+            Message::SaveDoc => self.save_active(),
+
+            Message::CloseDoc(index) => {
+                if index < self.docs.len() {
+                    self.docs.remove(index);
+                    self.active = match self.active {
+                        Some(active) if active > index => Some(active - 1),
+                        Some(active) if active == index => {
+                            if self.docs.is_empty() {
+                                None
+                            } else {
+                                Some(active.min(self.docs.len() - 1))
+                            }
+                        }
+                        other => other,
+                    };
+                }
+                Task::none()
+            }
+
+            Message::ActivateDoc(index) => {
+                if index < self.docs.len() {
+                    self.active = Some(index);
+                }
+                Task::none()
+            }
+
+            Message::PollWatcher => {
+                let changed = self
+                    .watcher
+                    .as_ref()
+                    .map(FsWatcher::drain)
+                    .unwrap_or(false);
+
+                if !changed {
+                    return Task::none();
+                }
+
+                if let Some(tree) = &mut self.tree {
+                    tree.reload_preserving();
+                }
+
+                self.reload_clean_docs();
+
+                if let Some(root) = &self.project {
+                    return Task::perform(
+                        watcher::git_status(root.clone()),
+                        Message::GitStatus,
+                    )
+                    .map(cosmic::Action::App);
+                }
+                Task::none()
+            }
+
+            Message::GitStatus(status) => {
+                self.git = status;
+                Task::none()
+            }
+
+            Message::ChatReady(sender) => {
+                self.chat_tx = Some(sender);
+                Task::none()
+            }
+
+            Message::ChatDelta(delta) => {
+                if let Some(last) = self.messages.last_mut() {
+                    last.content.push_str(&delta);
+                    if last.role == Role::Assistant {
+                        last.items = cosmic::widget::markdown::parse(&last.content).collect();
+                    }
+                }
+                Task::none()
+            }
+
+            Message::ChatDone => {
+                self.streaming = false;
+                if self.config.notify_ai
+                    && notify::allowed(self.config.notify_policy, self.focused)
+                {
+                    let preview: String = self
+                        .messages
+                        .last()
+                        .map(|m| m.content.chars().take(160).collect())
+                        .unwrap_or_default();
+                    notify::send("CossI — reply ready", &preview, false);
+                }
+                Task::none()
+            }
+
+            Message::ChatError(error) => {
+                self.streaming = false;
+                self.chat_error = Some(error.clone());
+                self.toast(format!("Chat error: {error}"))
+            }
+
+            Message::FetchModels => {
+                let endpoint = self.lane_endpoint();
+                let lane = self.chat_lane;
+                Task::perform(ollama::list_models(endpoint), move |result| {
+                    Message::ModelsLoaded(lane, result)
+                })
+                .map(cosmic::Action::App)
+            }
+
+            Message::ModelsLoaded(lane, result) => {
+                match result {
+                    Ok(models) => {
+                        if self.lane_models.len() <= lane {
+                            self.lane_models.resize_with(lane + 1, Vec::new);
+                        }
+                        self.lane_models[lane] = models;
+
+                        if lane == self.chat_lane {
+                            let preferred = self.chat_model.clone().filter(|name| {
+                                self.lane_models[lane]
+                                    .iter()
+                                    .any(|model| &model.name == name)
+                            });
+                            self.chat_model = preferred.or_else(|| {
+                                ollama::pick_default_model(&self.lane_models[lane])
+                            });
+                        }
+                    }
+                    Err(why) => self.chat_error = Some(why),
+                }
+
+                if self.selftest
+                    && self.messages.is_empty()
+                    && self.chat_tx.is_some()
+                    && self.chat_model.is_some()
+                {
+                    self.composer =
+                        "In one short sentence, what is this Rust project?".into();
+                    return self.update(Message::SendChat);
+                }
+
+                Task::none()
+            }
+
+            Message::SetLane(index) => {
+                self.chat_lane = index.min(2);
+                let lane = self.chat_lane;
+                self.persist(move |config| config.chat_lane = lane);
+                self.chat_model = None;
+                self.chat_error = None;
+                if self.lane_models.get(lane).is_none_or(Vec::is_empty) {
+                    let endpoint = self.lane_endpoint();
+                    return Task::perform(ollama::list_models(endpoint), move |result| {
+                        Message::ModelsLoaded(lane, result)
+                    })
+                    .map(cosmic::Action::App);
+                }
+                self.chat_model = ollama::pick_default_model(&self.lane_models[lane]);
+                Task::none()
+            }
+
+            Message::SetModel(index) => {
+                if let Some(model) = self
+                    .lane_models
+                    .get(self.chat_lane)
+                    .and_then(|models| models.get(index))
+                {
+                    let name = model.name.clone();
+                    self.chat_model = Some(name.clone());
+                    self.persist(move |config| config.chat_model = name);
+                }
+                Task::none()
+            }
+
+            Message::ComposerChanged(value) => {
+                self.composer = value;
+                Task::none()
+            }
+
+            Message::SendChat => {
+                let text = self.composer.trim().to_string();
+                if text.is_empty() || self.streaming {
+                    return Task::none();
+                }
+                let Some(sender) = self.chat_tx.clone() else {
+                    return self.toast("Chat service is starting — try again in a moment");
+                };
+                let Some(model) = self.chat_model.clone() else {
+                    return self.toast("No model selected on this lane");
+                };
+
+                self.composer.clear();
+                self.chat_error = None;
+                self.messages.push(DisplayMessage {
+                    role: Role::User,
+                    content: text,
+                    items: Vec::new(),
+                });
+                self.messages.push(DisplayMessage {
+                    role: Role::Assistant,
+                    content: String::new(),
+                    items: Vec::new(),
+                });
+                self.streaming = true;
+
+                let mut wire = vec![ChatMessage::system(self.system_prompt())];
+                for message in &self.messages {
+                    if message.content.is_empty() {
+                        continue;
+                    }
+                    wire.push(ChatMessage {
+                        role: match message.role {
+                            Role::User => "user".into(),
+                            Role::Assistant => "assistant".into(),
+                        },
+                        content: message.content.clone(),
+                    });
+                }
+
+                let request = ChatRequest {
+                    endpoint: self.lane_endpoint(),
+                    model,
+                    messages: wire,
+                    context_size: 32768,
+                };
+
+                Task::perform(
+                    async move {
+                        let _ = sender.send(request).await;
+                    },
+                    |()| Message::Noop,
+                )
+                .map(cosmic::Action::App)
+            }
+
+            Message::MicPressed => {
+                self.toast("Voice arrives in M4 — Super STT daemon is running")
+            }
+
+            Message::HideToBackground => self.minimize(),
+
+            Message::OpenLink(url) => {
+                let _ = open::that_detached(url);
+                Task::none()
+            }
+
+            Message::Quit => {
+                std::process::exit(0);
+            }
+        }
+    }
+}
+
+impl AppModel {
+    fn persist(&mut self, change: impl FnOnce(&mut Config)) {
+        change(&mut self.config);
+        if let Some(handle) = &self.cfg_handle
+            && let Err(why) = self.config.write_entry(handle)
+        {
+            eprintln!("failed to save config: {why}");
+        }
+    }
+
+    fn toast(&mut self, text: impl Into<String>) -> Task<cosmic::Action<Message>> {
+        self.toasts
+            .push(Toast::new(text).duration(Duration::from_secs(5)))
+            .map(cosmic::Action::App)
+    }
+
+    fn reload_project(&mut self) -> Task<cosmic::Action<Message>> {
+        if let Some(root) = &self.project {
+            self.tree = Some(Tree::load(root.clone()));
+            self.git.clear();
+            return Task::perform(
+                watcher::git_status(root.clone()),
+                Message::GitStatus,
+            )
+            .map(cosmic::Action::App);
+        }
+        Task::none()
+    }
+
+    fn reload_clean_docs(&mut self) {
+        for doc in &mut self.docs {
+            if doc.dirty {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&doc.path) else {
+                continue;
+            };
+            let mtime = meta.modified().ok();
+            if mtime == doc.mtime {
+                continue;
+            }
+            if meta.len() > MAX_EDIT_BYTES {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&doc.path) {
+                doc.content = text_editor::Content::<cosmic::Renderer>::with_text(&text);
+                doc.mtime = mtime;
+            }
+        }
+    }
+
+    fn save_active(&mut self) -> Task<cosmic::Action<Message>> {
+        let Some(index) = self.active else {
+            return Task::none();
+        };
+        let Some(doc) = self.docs.get_mut(index) else {
+            return Task::none();
+        };
+
+        match std::fs::write(&doc.path, doc.content.text()) {
+            Ok(()) => {
+                doc.dirty = false;
+                doc.mtime = std::fs::metadata(&doc.path)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok());
+                let name = doc
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.jobs.prune();
+                self.toast(format!("Saved {name}"))
+            }
+            Err(why) => self.toast(format!("Save failed: {why}")),
+        }
+    }
+
+    fn explorer_pane(&self) -> Element<'_, Message> {
+        if !self.left_open {
+            return widget::container(
+                widget::column::with_capacity(2)
+                    .spacing(6)
+                    .align_x(Alignment::Center)
+                    .padding(6)
+                    .push(
+                        widget::button::icon(icon::from_name("folder-symbolic"))
+                            .on_press(Message::ToggleExplorer)
+                            .tooltip("Show explorer"),
+                    )
+                    .push(
+                        widget::button::icon(icon::from_name("view-refresh-symbolic"))
+                            .on_press(Message::ReloadProject)
+                            .tooltip("Reload project"),
+                    ),
+            )
+            .class(cosmic::style::Container::Primary)
+            .width(Length::Fixed(44.0))
+            .height(Length::Fill)
+            .into();
+        }
+
+        let mut column = widget::column::with_capacity(4).spacing(6).padding(10);
+
+        column = column.push(
+            widget::row::with_capacity(3)
+                .align_y(Alignment::Center)
+                .push(widget::text::heading("Explorer"))
+                .push(widget::space::horizontal())
+                .push(
+                    widget::button::icon(icon::from_name("view-refresh-symbolic"))
+                        .on_press(Message::ReloadProject)
+                        .tooltip("Reload"),
+                )
+                .push(
+                    widget::button::icon(icon::from_name("go-previous-symbolic"))
+                        .on_press(Message::ToggleExplorer)
+                        .tooltip("Collapse"),
+                ),
+        );
+
+        column = column.push(widget::divider::horizontal::light());
+
+        if let Some(tree) = &self.tree {
+            let changed = self.git.len();
+            let mut meta = widget::row::with_capacity(2).spacing(8);
+            meta = meta.push(widget::text::caption(tree.root.display().to_string()));
+            if changed > 0 {
+                meta = meta.push(widget::text::caption(format!("{changed} changed")));
+            }
+            column = column.push(meta);
+
+            let mut list = widget::column::with_capacity(tree.entries.len()).spacing(1);
+            for entry in &tree.entries {
+                let badge = self.git.get(&entry.path).map(|code| git_letter(code));
+                list = list.push(tree_row(entry, tree.selected.as_deref(), badge));
+            }
+            column = column.push(widget::scrollable(list).height(Length::Fill));
+        } else {
+            column = column.push(widget::text::caption("No project open"));
+        }
+
+        widget::container(column)
+            .class(cosmic::style::Container::Primary)
+            .width(Length::Fixed(self.left_width))
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn center_pane(&self) -> Element<'_, Message> {
+        let Some(index) = self.active else {
+            return widget::container(self.welcome_pane())
+                .class(cosmic::style::Container::Background)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        };
+        let Some(doc) = self.docs.get(index) else {
+            return widget::container(self.welcome_pane())
+                .class(cosmic::style::Container::Background)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        };
+
+        let tab_bar = self.tab_bar();
+        let header = widget::row::with_capacity(3)
+            .align_y(Alignment::Center)
+            .spacing(8)
+            .padding([6, 12])
+            .push(widget::text::caption(doc.path.display().to_string()))
+            .push(widget::space::horizontal())
+            .push(
+                widget::button::icon(icon::from_name("document-save-symbolic"))
+                    .on_press(Message::SaveDoc)
+                    .tooltip("Save (Ctrl+S)"),
+            );
+
+        let token = doc
+            .path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("txt");
+        let theme = config::syntax_theme(&self.config.syntax_theme, self.is_dark());
+
+        let editor = cosmic::iced::widget::TextEditor::new(&doc.content)
+            .on_action(Message::EditorAction)
+            .font(cosmic::font::mono())
+            .size(self.config.editor_font_size)
+            .highlight(token, theme)
+            .height(Length::Fill)
+            .padding(12);
+
+        widget::container(
+            widget::column::with_capacity(4)
+                .push(tab_bar)
+                .push(widget::divider::horizontal::light())
+                .push(header)
+                .push(editor),
+        )
+        .class(cosmic::style::Container::Background)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn tab_bar(&self) -> Element<'_, Message> {
+        let mut row = widget::row::with_capacity(self.docs.len() + 1)
+            .spacing(2)
+            .padding([4, 6]);
+
+        for (index, doc) in self.docs.iter().enumerate() {
+            let name = doc
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let label = if doc.dirty {
+                format!("{name} •")
+            } else {
+                name
+            };
+
+            let active = self.active == Some(index);
+            let tab = widget::button::custom(widget::text(label).size(12))
+                .on_press(Message::ActivateDoc(index))
+                .class(if active {
+                    cosmic::style::Button::Suggested
+                } else {
+                    cosmic::style::Button::Text
+                });
+
+            row = row.push(tab).push(
+                widget::button::icon(icon::from_name("window-close-symbolic"))
+                    .on_press(Message::CloseDoc(index))
+                    .tooltip("Close"),
+            );
+        }
+
+        row.push(widget::space::horizontal()).into()
+    }
+
+    fn welcome_pane(&self) -> Element<'_, Message> {
+        let project_line = self
+            .project
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "No project selected".to_string());
+
+        let files = self
+            .tree
+            .as_ref()
+            .map(Tree::top_level_count)
+            .unwrap_or(0);
+
+        let body = widget::column::with_capacity(8)
+            .spacing(14)
+            .padding(48)
+            .max_width(680.0)
+            .push(widget::text::title1("CossI"))
+            .push(widget::text::body(
+                "A workbench for coding with local models. Explorer on the left, editor in the middle, chat on the right.",
+            ))
+            .push(widget::divider::horizontal::light())
+            .push(
+                widget::row::with_capacity(2)
+                    .spacing(12)
+                    .push(widget::text::caption("Project"))
+                    .push(widget::text(project_line)),
+            )
+            .push(
+                widget::row::with_capacity(2)
+                    .spacing(12)
+                    .push(widget::text::caption("Top level"))
+                    .push(widget::text(format!("{files} entries"))),
+            )
+            .push(widget::text::caption(
+                "Pick a file in the explorer to edit it. Ctrl+S saves; the explorer updates as files change on disk.",
+            ));
+
+        widget::container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    fn chat_pane(&self) -> Element<'_, Message> {
+        if !self.right_open {
+            return widget::container(
+                widget::column::with_capacity(1)
+                    .padding(6)
+                    .align_x(Alignment::Center)
+                    .push(
+                        widget::button::icon(icon::from_name("chat-symbolic"))
+                            .on_press(Message::ToggleChat)
+                            .tooltip("Show chat"),
+                    ),
+            )
+            .class(cosmic::style::Container::Secondary)
+            .width(Length::Fixed(44.0))
+            .height(Length::Fill)
+            .into();
+        }
+
+        let lanes = self.lane_labels();
+        let lane_index = Some(self.chat_lane.min(lanes.len().saturating_sub(1)));
+        let model_names: Vec<String> = self
+            .lane_models
+            .get(self.chat_lane)
+            .map(|models| models.iter().map(|model| model.name.clone()).collect())
+            .unwrap_or_default();
+        let model_index = self
+            .chat_model
+            .as_ref()
+            .and_then(|name| model_names.iter().position(|model| model == name))
+            .or(if model_names.is_empty() { None } else { Some(0) });
+
+        let header = widget::row::with_capacity(3)
+            .align_y(Alignment::Center)
+            .spacing(6)
+            .push(widget::text::heading("Chat"))
+            .push(widget::space::horizontal())
+            .push(
+                widget::button::icon(icon::from_name("go-next-symbolic"))
+                    .on_press(Message::ToggleChat)
+                    .tooltip("Collapse"),
+            );
+
+        let pickers = widget::row::with_capacity(3)
+            .align_y(Alignment::Center)
+            .spacing(6)
+            .push(widget::dropdown(lanes, lane_index, Message::SetLane))
+            .push(widget::dropdown(model_names, model_index, Message::SetModel))
+            .push(
+                widget::button::icon(icon::from_name("view-refresh-symbolic"))
+                    .on_press(Message::FetchModels)
+                    .tooltip("Refresh models"),
+            );
+
+        let mut list = widget::column::with_capacity(self.messages.len() + 2)
+            .spacing(10)
+            .padding([8, 4]);
+
+        if self.messages.is_empty() {
+            list = list
+                .push(widget::text::body("Ask about the project, or paste an error."))
+                .push(widget::text::caption(format!(
+                    "{} · {}",
+                    self.lane_endpoint(),
+                    self.chat_model.clone().unwrap_or_else(|| "no model".into())
+                )));
+        }
+
+        for message in &self.messages {
+            list = list.push(message_bubble(
+                message,
+                self.config.chat_font_size,
+                self.is_dark(),
+            ));
+        }
+
+        if self.streaming {
+            list = list.push(widget::text::caption("CossI is thinking…"));
+        }
+
+        if let Some(error) = &self.chat_error {
+            list = list.push(widget::text::caption(format!("Error: {error}")));
+        }
+
+        let composer = widget::column::with_capacity(2)
+            .spacing(6)
+            .padding(10)
+            .push(
+                widget::text_input("Message CossI…", &self.composer)
+                    .on_input(Message::ComposerChanged)
+                    .on_submit(|_| Message::SendChat)
+                    .width(Length::Fill),
+            )
+            .push(
+                widget::row::with_capacity(3)
+                    .spacing(6)
+                    .push(
+                        widget::button::icon(
+                            icon::from_name("audio-input-microphone-symbolic"),
+                        )
+                        .on_press(Message::MicPressed)
+                        .tooltip("Voice (M4)"),
+                    )
+                    .push(widget::space::horizontal())
+                    .push(widget::button::suggested("Send").on_press(Message::SendChat)),
+            );
+
+        widget::container(
+            widget::column::with_capacity(7)
+                .spacing(6)
+                .padding(10)
+                .push(header)
+                .push(widget::divider::horizontal::light())
+                .push(pickers)
+                .push(widget::divider::horizontal::light())
+                .push(widget::scrollable(list).height(Length::Fill))
+                .push(widget::divider::horizontal::light())
+                .push(composer),
+        )
+        .class(cosmic::style::Container::Secondary)
+        .width(Length::Fixed(self.right_width))
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn lane_labels(&self) -> Vec<String> {
+        vec![
+            format!("GPU · {}", short_endpoint(&self.config.gpu_endpoint)),
+            format!("CPU · {}", short_endpoint(&self.config.cpu_endpoint)),
+            format!("NAS · {}", short_endpoint(&self.config.nas_endpoint)),
+        ]
+    }
+
+    fn lane_endpoint(&self) -> String {
+        match self.chat_lane {
+            1 => self.config.cpu_endpoint.clone(),
+            2 => self.config.nas_endpoint.clone(),
+            _ => self.config.gpu_endpoint.clone(),
+        }
+    }
+
+    fn system_prompt(&self) -> String {
+        let project = self
+            .project
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "an unknown directory".to_string());
+        format!(
+            "You are CossI, a coding assistant inside a native COSMIC desktop app.              The active project root is {project}. Be concise and practical.              When you show code, use fenced blocks with a language tag."
+        )
+    }
+
+    fn status_bar(&self) -> Element<'_, Message> {
+        let path = self
+            .active
+            .and_then(|index| self.docs.get(index))
+            .map(|doc| doc.path.display().to_string())
+            .or_else(|| self.project.as_ref().map(|path| path.display().to_string()))
+            .unwrap_or_else(|| "No project".to_string());
+
+        let jobs = match self.jobs.latest_running() {
+            Some(job) => format!("{}: {}", job.kind.label(), job.title),
+            None => "Ready".to_string(),
+        };
+
+        let changes = if self.git.is_empty() {
+            String::new()
+        } else {
+            format!("{} changed", self.git.len())
+        };
+
+        widget::container(
+            widget::row::with_capacity(6)
+                .align_y(Alignment::Center)
+                .spacing(12)
+                .padding([4, 10])
+                .push(widget::text::caption(path))
+                .push(widget::space::horizontal())
+                .push(widget::text::caption(changes))
+                .push(widget::text::caption(jobs))
+                .push(widget::text::caption(format!(
+                    "theme: {}",
+                    self.config.theme.label()
+                )))
+                .push(widget::text::caption(format!("v{}", env!("CARGO_PKG_VERSION")))),
+        )
+        .class(cosmic::style::Container::Primary)
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn is_dark(&self) -> bool {
+        self.core.system_theme().cosmic().is_dark
+    }
+
+    fn settings_view(&self) -> Element<'_, Message> {
+        let theme_options: Vec<String> =
+            ThemeChoice::ALL.iter().map(|c| c.label().to_string()).collect();
+        let close_options: Vec<String> = CloseAction::ALL
+            .iter()
+            .map(|c| c.label().to_string())
+            .collect();
+        let policy_options: Vec<String> = NotifyPolicy::ALL
+            .iter()
+            .map(|c| c.label().to_string())
+            .collect();
+        let syntax_options: Vec<String> = SYNTAX_THEMES.iter().map(|s| (*s).to_string()).collect();
+        let syntax_index = SYNTAX_THEMES
+            .iter()
+            .position(|name| *name == self.config.syntax_theme)
+            .unwrap_or(0);
+
+        let appearance = widget::settings::section()
+            .title("Appearance")
+            .add(
+                widget::settings::item::builder("Theme")
+                    .description("System follows your COSMIC light/dark setting")
+                    .control(widget::dropdown(
+                        theme_options,
+                        Some(self.config.theme.index()),
+                        Message::SetTheme,
+                    )),
+            )
+            .add(
+                widget::settings::item::builder("Interface scale").control(widget::slider(
+                    0.8..=1.4,
+                    self.config.ui_scale,
+                    Message::SetUiScale,
+                )),
+            )
+            .add(
+                widget::settings::item::builder("Editor text size").control(widget::slider(
+                    10.0..=28.0,
+                    self.config.editor_font_size,
+                    Message::SetEditorFont,
+                )),
+            )
+            .add(
+                widget::settings::item::builder("Chat text size").control(widget::slider(
+                    10.0..=24.0,
+                    self.config.chat_font_size,
+                    Message::SetChatFont,
+                )),
+            )
+            .add(
+                widget::settings::item::builder("Syntax colours").control(widget::dropdown(
+                    syntax_options,
+                    Some(syntax_index),
+                    Message::SetSyntaxTheme,
+                )),
+            );
+
+        let window_section = widget::settings::section()
+            .title("Window")
+            .add(
+                widget::settings::item::builder("Close button")
+                    .description("Hide keeps CossI running and watching the project")
+                    .control(widget::dropdown(
+                        close_options,
+                        Some(self.config.close_action.index()),
+                        Message::SetCloseAction,
+                    )),
+            )
+            .add(
+                widget::settings::item::builder("Notifications")
+                    .description("Desktop notifications when work finishes")
+                    .control(widget::button::standard("Test").on_press(Message::TestNotification)),
+            );
+
+        let notify_section = widget::settings::section()
+            .title("Notify me")
+            .add(
+                widget::settings::item::builder("Policy").control(widget::dropdown(
+                    policy_options,
+                    Some(self.config.notify_policy.index()),
+                    Message::SetNotifyPolicy,
+                )),
+            )
+            .add(
+                widget::settings::item::builder("AI replies").control(
+                    widget::toggler(self.config.notify_ai).on_toggle(Message::ToggleNotifyAi),
+                ),
+            )
+            .add(
+                widget::settings::item::builder("Long-running jobs").control(
+                    widget::toggler(self.config.notify_jobs).on_toggle(Message::ToggleNotifyJobs),
+                ),
+            );
+
+        let about_section = widget::settings::section().title("About").add(
+            widget::settings::item::builder("CossI")
+                .description("Cosmic AI coding workbench")
+                .control(widget::button::standard("About").on_press(Message::OpenAbout)),
+        );
+
+        widget::column::with_capacity(5)
+            .spacing(18)
+            .padding(4)
+            .push(appearance)
+            .push(window_section)
+            .push(notify_section)
+            .push(about_section)
+            .into()
+    }
+}
+
+fn git_letter(code: &str) -> &'static str {
+    if code.contains("??") {
+        "U"
+    } else if code.contains('D') {
+        "D"
+    } else if code.contains('A') {
+        "A"
+    } else if code.contains('R') {
+        "R"
+    } else {
+        "M"
+    }
+}
+
+fn tree_row<'a>(
+    entry: &'a crate::tree::Entry,
+    selected: Option<&'a Path>,
+    badge: Option<&'static str>,
+) -> Element<'a, Message> {
+    let indent = 8 + entry.depth as u16 * 14;
+
+    let glyph = if entry.is_dir {
+        if entry.expanded {
+            "folder-open-symbolic"
+        } else {
+            "folder-symbolic"
+        }
+    } else {
+        "text-x-generic-symbolic"
+    };
+
+    let mut row = widget::row::with_capacity(3)
+        .align_y(Alignment::Center)
+        .spacing(6)
+        .push(widget::icon(icon::from_name(glyph).into()).size(16))
+        .push(widget::text(entry.name.clone()).size(13));
+
+    if let Some(badge) = badge {
+        row = row.push(
+            widget::container(widget::text(badge).size(10))
+                .class(cosmic::style::Container::Card)
+                .padding([0u16, 4]),
+        );
+    }
+
+    if entry.is_dir && !entry.empty_dir {
+        row = row.push(widget::space::horizontal()).push(
+            widget::icon(
+                icon::from_name(if entry.expanded {
+                    "pan-down-symbolic"
+                } else {
+                    "pan-end-symbolic"
+                })
+                .into(),
+            )
+            .size(12),
+        );
+    }
+
+    let is_selected = selected == Some(entry.path.as_path());
+    let message = if entry.is_dir {
+        Message::ToggleDir(entry.path.clone())
+    } else {
+        Message::OpenFile(entry.path.clone())
+    };
+
+    let button = widget::button::custom(row)
+        .on_press(message)
+        .width(Length::Fill)
+        .class(if is_selected {
+            cosmic::style::Button::Suggested
+        } else {
+            cosmic::style::Button::Text
+        });
+
+    widget::container(button)
+        .padding([1u16, 0, 1, indent])
+        .width(Length::Fill)
+        .into()
+}
+
+fn short_endpoint(endpoint: &str) -> String {
+    endpoint
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .to_string()
+}
+
+fn message_bubble<'a>(
+    message: &'a DisplayMessage,
+    size: f32,
+    dark: bool,
+) -> Element<'a, Message> {
+    let role = match message.role {
+        Role::User => "You",
+        Role::Assistant => "CossI",
+    };
+
+    let content: Element<'a, Message> = match message.role {
+        Role::Assistant if !message.items.is_empty() => {
+            markdown_element(&message.items, size, dark)
+        }
+        _ => widget::text(message.content.clone())
+            .size(size)
+            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            .into(),
+    };
+
+    widget::container(
+        widget::column::with_capacity(2)
+            .spacing(4)
+            .push(widget::text::caption(role))
+            .push(content),
+    )
+    .class(cosmic::style::Container::Card)
+    .padding(10)
+    .width(Length::Fill)
+    .into()
+}
+
+fn markdown_element<'a>(
+    items: &'a [cosmic::widget::markdown::Item],
+    size: f32,
+    dark: bool,
+) -> Element<'a, Message> {
+    use cosmic::widget::markdown;
+
+    let palette = if dark {
+        cosmic::iced::theme::Palette::DARK
+    } else {
+        cosmic::iced::theme::Palette::LIGHT
+    };
+    let settings = markdown::Settings::with_text_size(size, markdown::Style::from_palette(palette));
+    let element: Element<'a, String> = markdown::view(items, settings);
+    element.map(Message::OpenLink)
+}
+
+fn load_doc(path: &Path) -> Result<Doc, String> {
+    let meta = std::fs::metadata(path).map_err(|why| format!("{why}"))?;
+    if meta.len() > MAX_EDIT_BYTES {
+        return Err(format!(
+            "{:.1} MB is larger than the {:.0} MB editing limit",
+            meta.len() as f64 / 1_048_576.0,
+            MAX_EDIT_BYTES as f64 / 1_048_576.0
+        ));
+    }
+
+    let text = std::fs::read_to_string(path)
+        .map_err(|why| format!("binary or unreadable ({why})"))?;
+
+    Ok(Doc {
+        path: path.to_path_buf(),
+        content: text_editor::Content::<cosmic::Renderer>::with_text(&text),
+        dirty: false,
+        mtime: meta.modified().ok(),
+    })
+}

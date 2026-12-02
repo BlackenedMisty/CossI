@@ -1,0 +1,30 @@
+# CossI
+
+Cosmic AI coding workbench for local models — a native COSMIC/Rust desktop app.
+
+Explorer on the left, editor in the middle, chat on the right, talking directly
+to local Ollama lanes.
+
+## Run
+
+```bash
+cargo run -- /path/to/project
+```
+
+## Diagnostics
+
+```bash
+cossi lanes                     # list models on every lane
+cossi ask "summarise src/main.rs" --model qwen3.5:4b --lane 0
+```
+
+## Status
+
+- M0 shell, settings, notifications, close-to-background — done
+- M1 explorer, live file watcher, git badges — done
+- M2 editor with tabs, syntax highlighting, Ctrl+S, external reload — done
+- M3 streaming chat with model/lane pickers and markdown — done
+- M4 voice (Super STT + TTS) — next
+- M5 retrieval · M6 diff gates · M7 exec/git · M8 subagents, notes, tray
+
+MPL-2.0.

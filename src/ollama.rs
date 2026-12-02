@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Ollama transport: model discovery and streaming chat over native `/api/chat`.
+
+use futures::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".into(),
+            content: content.into(),
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: content.into(),
+        }
+    }
+
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".into(),
+            content: content.into(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ChatRequest {
+    pub endpoint: String,
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    pub context_size: u32,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Ready(mpsc::Sender<ChatRequest>),
+    Delta(String),
+    Done,
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteModel {
+    pub name: String,
+    pub parameters: Option<String>,
+    pub quantization: Option<String>,
+    pub size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct TagsResponse {
+    models: Vec<TagModel>,
+}
+
+#[derive(Deserialize)]
+struct TagModel {
+    name: String,
+    size: Option<u64>,
+    #[serde(default)]
+    details: TagDetails,
+}
+
+#[derive(Deserialize, Default)]
+struct TagDetails {
+    parameter_size: Option<String>,
+    quantization_level: Option<String>,
+}
+
+/// List the models available on a lane.
+pub async fn list_models(endpoint: String) -> Result<Vec<RemoteModel>, String> {
+    let url = format!("{}/api/tags", endpoint.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|why| why.to_string())?;
+
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|why| format!("{why}"))?;
+
+    if !response.status().is_success() {
+        return Err(format!("lane returned HTTP {}", response.status()));
+    }
+
+    let tags: TagsResponse = response.json().await.map_err(|why| why.to_string())?;
+    let mut models: Vec<RemoteModel> = tags
+        .models
+        .into_iter()
+        .map(|model| RemoteModel {
+            name: model.name,
+            parameters: model.details.parameter_size,
+            quantization: model.details.quantization_level,
+            size: model.size,
+        })
+        .collect();
+    models.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(models)
+}
+
+/// Choose a sensible chat model, preferring instruction-tuned coding models
+/// over roleplay or embedding models that happen to sort first.
+pub fn pick_default_model(models: &[RemoteModel]) -> Option<String> {
+    const PREFERRED: [&str; 6] = [
+        "qwen3.5:4b",
+        "qwen3.5",
+        "qwen2.5-coder",
+        "gemma4-128k",
+        "deepseek",
+        "gemma4",
+    ];
+    const AVOID: [&str; 5] = ["embed", "nsfw", "roleplay", "rp", "alice"];
+
+    for wanted in PREFERRED {
+        if let Some(model) = models.iter().find(|model| {
+            model.name.contains(wanted)
+                && !AVOID
+                    .iter()
+                    .any(|avoid| model.name.to_lowercase().contains(avoid))
+        }) {
+            return Some(model.name.clone());
+        }
+    }
+
+    models
+        .iter()
+        .find(|model| !AVOID.iter().any(|avoid| model.name.to_lowercase().contains(avoid)))
+        .or_else(|| models.first())
+        .map(|model| model.name.clone())
+}
+
+impl fmt::Display for RemoteModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name)
+    }
+}
+
+/// A long-lived chat service. The UI receives `Event::Ready` with a request
+/// sender, then every reply arrives as `Delta` events until `Done`.
+pub fn service() -> impl futures::Stream<Item = Event> + Send + 'static {
+    cosmic::iced::stream::channel(
+        64,
+        |mut output: futures::channel::mpsc::Sender<Event>| async move {
+            let (tx, mut rx) = mpsc::channel::<ChatRequest>(8);
+            if output.send(Event::Ready(tx)).await.is_err() {
+                return;
+            }
+
+            let client = reqwest::Client::new();
+
+            while let Some(request) = rx.recv().await {
+                let body = serde_json::json!({
+                    "model": request.model,
+                    "messages": request.messages,
+                    "stream": true,
+                    "think": false,
+                    "options": {
+                        "num_ctx": request.context_size,
+                    },
+                });
+
+                let url = format!("{}/api/chat", request.endpoint.trim_end_matches('/'));
+
+                let response = match client.post(url).json(&body).send().await {
+                    Ok(response) => response,
+                    Err(why) => {
+                        let _ = output.send(Event::Error(why.to_string())).await;
+                        continue;
+                    }
+                };
+
+                if !response.status().is_success() {
+                    let status = response.status();
+                    let text = response.text().await.unwrap_or_default();
+                    let _ = output
+                        .send(Event::Error(format!("HTTP {status}: {text}")))
+                        .await;
+                    continue;
+                }
+
+                let mut stream = response.bytes_stream();
+                let mut buffer = String::new();
+
+                while let Some(chunk) = stream.next().await {
+                    let Ok(bytes) = chunk else {
+                        let _ = output.send(Event::Error("stream interrupted".into())).await;
+                        break;
+                    };
+                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+
+                    while let Some(position) = buffer.find('\n') {
+                        let line: String = buffer.drain(..=position).collect();
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let Ok(value) =
+                            serde_json::from_str::<serde_json::Value>(line)
+                        else {
+                            continue;
+                        };
+
+                        if let Some(error) =
+                            value.get("error").and_then(|error| error.as_str())
+                        {
+                            let _ = output.send(Event::Error(error.to_string())).await;
+                            continue;
+                        }
+
+                        if let Some(delta) = value
+                            .get("message")
+                            .and_then(|message| message.get("content"))
+                            .and_then(|content| content.as_str())
+                            && !delta.is_empty()
+                        {
+                            let _ = output.send(Event::Delta(delta.to_string())).await;
+                        }
+
+                        if value
+                            .get("done")
+                            .and_then(|done| done.as_bool())
+                            .unwrap_or(false)
+                        {
+                            let _ = output.send(Event::Done).await;
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
+/// Headless helper used by `cossi ask` so the transport can be verified
+/// without the GUI.
+pub async fn ask_streaming(
+    endpoint: String,
+    model: String,
+    prompt: String,
+) -> Result<(), String> {
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [ChatMessage::user(prompt)],
+        "stream": true,
+        "think": false,
+    });
+
+    let response = client
+        .post(format!("{}/api/chat", endpoint.trim_end_matches('/')))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|why| why.to_string())?;
+
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}: {}", response.status(), response.text().await.unwrap_or_default()));
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|why| why.to_string())?;
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(position) = buffer.find('\n') {
+            let line: String = buffer.drain(..=position).collect();
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if let Some(delta) = value
+                .get("message")
+                .and_then(|message| message.get("content"))
+                .and_then(|content| content.as_str())
+            {
+                print!("{delta}");
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+            }
+        }
+    }
+    println!();
+    Ok(())
+}
