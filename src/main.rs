@@ -144,7 +144,7 @@ fn main() -> cosmic::iced::Result {
                 .min_height(560.0),
         )
         .default_text_size(14.0)
-        .scale_factor(config.ui_scale.clamp(0.8, 1.4))
+        .scale_factor(1.0)
         .theme(theme)
         .exit_on_close(false);
 

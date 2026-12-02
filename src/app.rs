@@ -96,6 +96,8 @@ pub enum Message {
     OpenFile(PathBuf),
     ReloadProject,
     EditorAction(text_editor::Action),
+    SelectAll,
+    CloseTab,
     SaveDoc,
     CloseDoc(usize),
     ActivateDoc(usize),
@@ -116,6 +118,43 @@ pub enum Message {
     OpenLink(String),
     Quit,
     Noop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAction {
+    Save,
+    SelectAll,
+    CloseTab,
+    ToggleExplorer,
+    ToggleChat,
+    ThemeSystem,
+    ThemeDark,
+    ThemeLight,
+    Settings,
+    About,
+    Repository,
+    Quit,
+}
+
+impl cosmic::widget::menu::action::MenuAction for MenuAction {
+    type Message = Message;
+
+    fn message(&self) -> Message {
+        match self {
+            Self::Save => Message::SaveDoc,
+            Self::SelectAll => Message::SelectAll,
+            Self::CloseTab => Message::CloseTab,
+            Self::ToggleExplorer => Message::ToggleExplorer,
+            Self::ToggleChat => Message::ToggleChat,
+            Self::ThemeSystem => Message::SetTheme(0),
+            Self::ThemeDark => Message::SetTheme(1),
+            Self::ThemeLight => Message::SetTheme(2),
+            Self::Settings => Message::OpenSettings,
+            Self::About => Message::OpenAbout,
+            Self::Repository => Message::OpenLink(REPOSITORY.to_string()),
+            Self::Quit => Message::Quit,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -248,7 +287,7 @@ impl cosmic::Application for AppModel {
             ContextPage::Settings => context_drawer::context_drawer(
                 widget::column::with_capacity(2)
                     .spacing(10)
-                    .push(widget::text::title3("Settings"))
+                    .push(widget::text::title3("Settings").size(self.fs(20.0)))
                     .push(widget::scrollable(self.settings_view())),
                 Message::CloseContext,
             ),
@@ -260,21 +299,9 @@ impl cosmic::Application for AppModel {
             .align_y(Alignment::Center)
             .spacing(8)
             .push(widget::icon(widget::icon::from_svg_bytes(APP_ICON)).size(22))
-            .push(widget::text::title4("CossI"));
+            .push(widget::text::title4("CossI").size(self.fs(18.0)));
 
-        if let Some(project) = &self.project {
-            let name = project
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| project.display().to_string());
-            header = header.push(
-                widget::container(widget::text::caption(name))
-                    .class(cosmic::style::Container::Card)
-                    .padding([2u16, 8]),
-            );
-        }
-
-        vec![header.into()]
+        vec![header.into(), self.menu_bar()]
     }
 
     fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
@@ -406,9 +433,9 @@ impl cosmic::Application for AppModel {
             }
 
             Message::SetUiScale(scale) => {
-                let scale = scale.clamp(0.8, 1.4);
+                let scale = scale.clamp(0.85, 1.4);
                 self.persist(|config| config.ui_scale = scale);
-                cosmic::command::set_scaling_factor::<Message>(scale)
+                Task::none()
             }
 
             Message::SetCloseAction(index) => {
@@ -539,6 +566,22 @@ impl cosmic::Application for AppModel {
             }
 
             Message::SaveDoc => self.save_active(),
+
+            Message::SelectAll => {
+                if let Some(index) = self.active
+                    && let Some(doc) = self.docs.get_mut(index)
+                {
+                    doc.content.perform(text_editor::Action::SelectAll);
+                }
+                Task::none()
+            }
+
+            Message::CloseTab => {
+                if let Some(index) = self.active {
+                    return self.update(Message::CloseDoc(index));
+                }
+                Task::none()
+            }
 
             Message::CloseDoc(index) => {
                 if index < self.docs.len() {
@@ -863,6 +906,77 @@ impl AppModel {
         }
     }
 
+    /// Global text scale applied to every widget we render ourselves.
+    fn fs(&self, base: f32) -> f32 {
+        (base * self.config.ui_scale).clamp(8.0, 48.0)
+    }
+
+    fn menu_bar(&self) -> Element<'_, Message> {
+        use cosmic::widget::menu;
+
+        let size = self.fs(14.0);
+        let root = |label: &'static str| {
+            widget::button::custom(widget::text(label).size(size))
+                .class(cosmic::style::Button::MenuRoot)
+        };
+        let binds: HashMap<menu::KeyBind, MenuAction> = HashMap::new();
+
+        let file = menu::Tree::with_children(
+            Element::<Message>::from(root("File")),
+            menu::items(
+                &binds,
+                vec![
+                    menu::Item::Button("Save", None, MenuAction::Save),
+                    menu::Item::Divider,
+                    menu::Item::Button("Close tab", None, MenuAction::CloseTab),
+                    menu::Item::Divider,
+                    menu::Item::Button("Quit", None, MenuAction::Quit),
+                ],
+            ),
+        );
+
+        let edit = menu::Tree::with_children(
+            Element::<Message>::from(root("Edit")),
+            menu::items(
+                &binds,
+                vec![
+                    menu::Item::Button("Save", None, MenuAction::Save),
+                    menu::Item::Button("Select all", None, MenuAction::SelectAll),
+                ],
+            ),
+        );
+
+        let view = menu::Tree::with_children(
+            Element::<Message>::from(root("View")),
+            menu::items(
+                &binds,
+                vec![
+                    menu::Item::Button("Explorer", None, MenuAction::ToggleExplorer),
+                    menu::Item::Button("Chat", None, MenuAction::ToggleChat),
+                    menu::Item::Divider,
+                    menu::Item::Button("System theme", None, MenuAction::ThemeSystem),
+                    menu::Item::Button("Dark theme", None, MenuAction::ThemeDark),
+                    menu::Item::Button("Light theme", None, MenuAction::ThemeLight),
+                    menu::Item::Divider,
+                    menu::Item::Button("Settings", None, MenuAction::Settings),
+                ],
+            ),
+        );
+
+        let help = menu::Tree::with_children(
+            Element::<Message>::from(root("Help")),
+            menu::items(
+                &binds,
+                vec![
+                    menu::Item::Button("About CossI", None, MenuAction::About),
+                    menu::Item::Button("Repository", None, MenuAction::Repository),
+                ],
+            ),
+        );
+
+        menu::bar(vec![file, edit, view, help]).into()
+    }
+
     fn explorer_pane(&self) -> Element<'_, Message> {
         if !self.left_open {
             return widget::container(
@@ -892,7 +1006,7 @@ impl AppModel {
         column = column.push(
             widget::row::with_capacity(3)
                 .align_y(Alignment::Center)
-                .push(widget::text::heading("Explorer"))
+                .push(widget::text::heading("Explorer").size(self.fs(16.0)))
                 .push(widget::space::horizontal())
                 .push(
                     widget::button::icon(icon::from_name("view-refresh-symbolic"))
@@ -911,20 +1025,20 @@ impl AppModel {
         if let Some(tree) = &self.tree {
             let changed = self.git.len();
             let mut meta = widget::row::with_capacity(2).spacing(8);
-            meta = meta.push(widget::text::caption(tree.root.display().to_string()));
+            meta = meta.push(widget::text::caption(tree.root.display().to_string()).size(self.fs(12.0)));
             if changed > 0 {
-                meta = meta.push(widget::text::caption(format!("{changed} changed")));
+                meta = meta.push(widget::text::caption(format!("{changed} changed")).size(self.fs(12.0)));
             }
             column = column.push(meta);
 
             let mut list = widget::column::with_capacity(tree.entries.len()).spacing(1);
             for entry in &tree.entries {
                 let badge = self.git.get(&entry.path).map(|code| git_letter(code));
-                list = list.push(tree_row(entry, tree.selected.as_deref(), badge));
+                list = list.push(tree_row(entry, tree.selected.as_deref(), badge, self.config.ui_scale));
             }
             column = column.push(widget::scrollable(list).height(Length::Fill));
         } else {
-            column = column.push(widget::text::caption("No project open"));
+            column = column.push(widget::text::caption("No project open").size(self.fs(12.0)));
         }
 
         widget::container(column)
@@ -955,7 +1069,7 @@ impl AppModel {
             .align_y(Alignment::Center)
             .spacing(8)
             .padding([6, 12])
-            .push(widget::text::caption(doc.path.display().to_string()))
+            .push(widget::text::caption(doc.path.display().to_string()).size(self.fs(12.0)))
             .push(widget::space::horizontal())
             .push(
                 widget::button::icon(icon::from_name("document-save-symbolic"))
@@ -973,7 +1087,7 @@ impl AppModel {
         let editor = cosmic::iced::widget::TextEditor::new(&doc.content)
             .on_action(Message::EditorAction)
             .font(cosmic::font::mono())
-            .size(self.config.editor_font_size)
+            .size(self.fs(self.config.editor_font_size))
             .highlight(token, theme)
             .height(Length::Fill)
             .padding(12);
@@ -1009,7 +1123,7 @@ impl AppModel {
             };
 
             let active = self.active == Some(index);
-            let tab = widget::button::custom(widget::text(label).size(12))
+            let tab = widget::button::custom(widget::text(label).size(self.fs(12.0)))
                 .on_press(Message::ActivateDoc(index))
                 .class(if active {
                     cosmic::style::Button::Suggested
@@ -1044,26 +1158,28 @@ impl AppModel {
             .spacing(14)
             .padding(48)
             .max_width(680.0)
-            .push(widget::text::title1("CossI"))
+            .push(widget::text::title1("CossI").size(self.fs(30.0)))
             .push(widget::text::body(
                 "A workbench for coding with local models. Explorer on the left, editor in the middle, chat on the right.",
-            ))
+            )
+            .size(self.fs(14.0)))
             .push(widget::divider::horizontal::light())
             .push(
                 widget::row::with_capacity(2)
                     .spacing(12)
-                    .push(widget::text::caption("Project"))
+                    .push(widget::text::caption("Project").size(self.fs(12.0)))
                     .push(widget::text(project_line)),
             )
             .push(
                 widget::row::with_capacity(2)
                     .spacing(12)
-                    .push(widget::text::caption("Top level"))
+                    .push(widget::text::caption("Top level").size(self.fs(12.0)))
                     .push(widget::text(format!("{files} entries"))),
             )
             .push(widget::text::caption(
                 "Pick a file in the explorer to edit it. Ctrl+S saves; the explorer updates as files change on disk.",
-            ));
+            )
+            .size(self.fs(12.0)));
 
         widget::container(body)
             .width(Length::Fill)
@@ -1107,7 +1223,7 @@ impl AppModel {
         let header = widget::row::with_capacity(3)
             .align_y(Alignment::Center)
             .spacing(6)
-            .push(widget::text::heading("Chat"))
+            .push(widget::text::heading("Chat").size(self.fs(16.0)))
             .push(widget::space::horizontal())
             .push(
                 widget::button::icon(icon::from_name("go-next-symbolic"))
@@ -1132,28 +1248,32 @@ impl AppModel {
 
         if self.messages.is_empty() {
             list = list
-                .push(widget::text::body("Ask about the project, or paste an error."))
-                .push(widget::text::caption(format!(
-                    "{} · {}",
-                    self.lane_endpoint(),
-                    self.chat_model.clone().unwrap_or_else(|| "no model".into())
-                )));
+                .push(widget::text::body("Ask about the project, or paste an error.").size(self.fs(14.0)))
+                .push(
+                    widget::text::caption(format!(
+                        "{} · {}",
+                        self.lane_endpoint(),
+                        self.chat_model.clone().unwrap_or_else(|| "no model".into())
+                    ))
+                    .size(self.fs(12.0)),
+                );
         }
 
         for message in &self.messages {
             list = list.push(message_bubble(
                 message,
-                self.config.chat_font_size,
+                self.fs(self.config.chat_font_size),
+                self.fs(12.0),
                 self.is_dark(),
             ));
         }
 
         if self.streaming {
-            list = list.push(widget::text::caption("CossI is thinking…"));
+            list = list.push(widget::text::caption("CossI is thinking…").size(self.fs(12.0)));
         }
 
         if let Some(error) = &self.chat_error {
-            list = list.push(widget::text::caption(format!("Error: {error}")));
+            list = list.push(widget::text::caption(format!("Error: {error}")).size(self.fs(12.0)));
         }
 
         let composer = widget::column::with_capacity(2)
@@ -1163,6 +1283,7 @@ impl AppModel {
                 widget::text_input("Message CossI…", &self.composer)
                     .on_input(Message::ComposerChanged)
                     .on_submit(|_| Message::SendChat)
+                    .size(self.fs(14.0))
                     .width(Length::Fill),
             )
             .push(
@@ -1248,15 +1369,16 @@ impl AppModel {
                 .align_y(Alignment::Center)
                 .spacing(12)
                 .padding([4, 10])
-                .push(widget::text::caption(path))
+                .push(widget::text::caption(path).size(self.fs(12.0)))
                 .push(widget::space::horizontal())
-                .push(widget::text::caption(changes))
-                .push(widget::text::caption(jobs))
+                .push(widget::text::caption(changes).size(self.fs(12.0)))
+                .push(widget::text::caption(jobs).size(self.fs(12.0)))
                 .push(widget::text::caption(format!(
                     "theme: {}",
                     self.config.theme.label()
-                )))
-                .push(widget::text::caption(format!("v{}", env!("CARGO_PKG_VERSION")))),
+                ))
+                .size(self.fs(12.0)))
+                .push(widget::text::caption(format!("v{}", env!("CARGO_PKG_VERSION"))).size(self.fs(12.0))),
         )
         .class(cosmic::style::Container::Primary)
         .width(Length::Fill)
@@ -1265,6 +1387,48 @@ impl AppModel {
 
     fn is_dark(&self) -> bool {
         self.core.system_theme().cosmic().is_dark
+    }
+
+    fn settings_row<'a>(
+        &'a self,
+        title: &'static str,
+        description: Option<&'static str>,
+        control: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let mut labels = widget::column::with_capacity(2)
+            .spacing(2)
+            .width(Length::Fill)
+            .push(widget::text(title).size(self.fs(14.0)));
+
+        if let Some(description) = description {
+            labels = labels.push(
+                widget::text::caption(description).size(self.fs(11.0)),
+            );
+        }
+
+        widget::row::with_capacity(2)
+            .align_y(Alignment::Center)
+            .spacing(8)
+            .padding([6, 0])
+            .push(labels)
+            .push(control)
+            .into()
+    }
+
+    fn settings_section<'a>(
+        &'a self,
+        title: &'static str,
+        rows: Vec<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let mut column = widget::column::with_capacity(rows.len() + 1)
+            .spacing(4)
+            .push(widget::text::heading(title).size(self.fs(15.0)));
+
+        for row in rows {
+            column = column.push(row);
+        }
+
+        column.into()
     }
 
     fn settings_view(&self) -> Element<'_, Message> {
@@ -1284,90 +1448,118 @@ impl AppModel {
             .position(|name| *name == self.config.syntax_theme)
             .unwrap_or(0);
 
-        let appearance = widget::settings::section()
-            .title("Appearance")
-            .add(
-                widget::settings::item::builder("Theme")
-                    .description("System follows your COSMIC light/dark setting")
-                    .control(widget::dropdown(
+        let appearance = self.settings_section(
+            "Appearance",
+            vec![
+                self.settings_row(
+                    "Theme",
+                    Some("System follows your COSMIC light/dark setting"),
+                    widget::dropdown(
                         theme_options,
                         Some(self.config.theme.index()),
                         Message::SetTheme,
-                    )),
-            )
-            .add(
-                widget::settings::item::builder("Interface scale").control(widget::slider(
-                    0.8..=1.4,
-                    self.config.ui_scale,
-                    Message::SetUiScale,
-                )),
-            )
-            .add(
-                widget::settings::item::builder("Editor text size").control(widget::slider(
-                    10.0..=28.0,
-                    self.config.editor_font_size,
-                    Message::SetEditorFont,
-                )),
-            )
-            .add(
-                widget::settings::item::builder("Chat text size").control(widget::slider(
-                    10.0..=24.0,
-                    self.config.chat_font_size,
-                    Message::SetChatFont,
-                )),
-            )
-            .add(
-                widget::settings::item::builder("Syntax colours").control(widget::dropdown(
-                    syntax_options,
-                    Some(syntax_index),
-                    Message::SetSyntaxTheme,
-                )),
-            );
+                    )
+                    .into(),
+                ),
+                self.settings_row(
+                    "App text size",
+                    Some("Scales every surface in CossI immediately"),
+                    widget::slider(0.85..=1.4, self.config.ui_scale, Message::SetUiScale).into(),
+                ),
+                self.settings_row(
+                    "Editor text size",
+                    Some("Code, gutter and tab labels"),
+                    widget::slider(
+                        10.0..=28.0,
+                        self.config.editor_font_size,
+                        Message::SetEditorFont,
+                    )
+                    .into(),
+                ),
+                self.settings_row(
+                    "Chat text size",
+                    Some("Messages and markdown"),
+                    widget::slider(
+                        10.0..=24.0,
+                        self.config.chat_font_size,
+                        Message::SetChatFont,
+                    )
+                    .into(),
+                ),
+                self.settings_row(
+                    "Syntax colours",
+                    Some("Code highlighting palette"),
+                    widget::dropdown(syntax_options, Some(syntax_index), Message::SetSyntaxTheme)
+                        .into(),
+                ),
+            ],
+        );
 
-        let window_section = widget::settings::section()
-            .title("Window")
-            .add(
-                widget::settings::item::builder("Close button")
-                    .description("Hide keeps CossI running and watching the project")
-                    .control(widget::dropdown(
+        let window_section = self.settings_section(
+            "Window",
+            vec![
+                self.settings_row(
+                    "Close button",
+                    Some("Hide keeps CossI running and watching the project"),
+                    widget::dropdown(
                         close_options,
                         Some(self.config.close_action.index()),
                         Message::SetCloseAction,
-                    )),
-            )
-            .add(
-                widget::settings::item::builder("Notifications")
-                    .description("Desktop notifications when work finishes")
-                    .control(widget::button::standard("Test").on_press(Message::TestNotification)),
-            );
-
-        let notify_section = widget::settings::section()
-            .title("Notify me")
-            .add(
-                widget::settings::item::builder("Policy").control(widget::dropdown(
-                    policy_options,
-                    Some(self.config.notify_policy.index()),
-                    Message::SetNotifyPolicy,
-                )),
-            )
-            .add(
-                widget::settings::item::builder("AI replies").control(
-                    widget::toggler(self.config.notify_ai).on_toggle(Message::ToggleNotifyAi),
+                    )
+                    .into(),
                 ),
-            )
-            .add(
-                widget::settings::item::builder("Long-running jobs").control(
-                    widget::toggler(self.config.notify_jobs).on_toggle(Message::ToggleNotifyJobs),
+                self.settings_row(
+                    "Notifications",
+                    Some("Desktop notifications when work finishes"),
+                    widget::button::standard("Test")
+                        .on_press(Message::TestNotification)
+                        .into(),
                 ),
-            );
-
-        let about_section = widget::settings::section().title("About").add(
-            widget::settings::item::builder("CossI")
-                .description("Cosmic AI coding workbench")
-                .control(widget::button::standard("About").on_press(Message::OpenAbout)),
+            ],
         );
 
-        widget::column::with_capacity(5)
+        let notify_section = self.settings_section(
+            "Notify me",
+            vec![
+                self.settings_row(
+                    "Policy",
+                    None,
+                    widget::dropdown(
+                        policy_options,
+                        Some(self.config.notify_policy.index()),
+                        Message::SetNotifyPolicy,
+                    )
+                    .into(),
+                ),
+                self.settings_row(
+                    "AI replies",
+                    None,
+                    widget::toggler(self.config.notify_ai)
+                        .on_toggle(Message::ToggleNotifyAi)
+                        .into(),
+                ),
+                self.settings_row(
+                    "Long-running jobs",
+                    None,
+                    widget::toggler(self.config.notify_jobs)
+                        .on_toggle(Message::ToggleNotifyJobs)
+                        .into(),
+                ),
+            ],
+        );
+
+        let about_section = self.settings_section(
+            "About",
+            vec![self.settings_row(
+                "CossI",
+                Some("Cosmic AI coding workbench"),
+                widget::button::standard("About")
+                    .on_press(Message::OpenAbout)
+                    .into(),
+            )],
+        );
+
+        widget::column::with_capacity(4)
             .spacing(18)
             .padding(4)
             .push(appearance)
@@ -1396,6 +1588,7 @@ fn tree_row<'a>(
     entry: &'a crate::tree::Entry,
     selected: Option<&'a Path>,
     badge: Option<&'static str>,
+    scale: f32,
 ) -> Element<'a, Message> {
     let indent = 8 + entry.depth as u16 * 14;
 
@@ -1412,12 +1605,12 @@ fn tree_row<'a>(
     let mut row = widget::row::with_capacity(3)
         .align_y(Alignment::Center)
         .spacing(6)
-        .push(widget::icon(icon::from_name(glyph).into()).size(16))
-        .push(widget::text(entry.name.clone()).size(13));
+        .push(widget::icon(icon::from_name(glyph).into()).size((16.0 * scale) as u16))
+        .push(widget::text(entry.name.clone()).size(13.0 * scale));
 
     if let Some(badge) = badge {
         row = row.push(
-            widget::container(widget::text(badge).size(10))
+            widget::container(widget::text(badge).size(10.0 * scale))
                 .class(cosmic::style::Container::Card)
                 .padding([0u16, 4]),
         );
@@ -1433,7 +1626,7 @@ fn tree_row<'a>(
                 })
                 .into(),
             )
-            .size(12),
+            .size((12.0 * scale) as u16),
         );
     }
 
@@ -1469,6 +1662,7 @@ fn short_endpoint(endpoint: &str) -> String {
 fn message_bubble<'a>(
     message: &'a DisplayMessage,
     size: f32,
+    caption_size: f32,
     dark: bool,
 ) -> Element<'a, Message> {
     let role = match message.role {
@@ -1489,7 +1683,7 @@ fn message_bubble<'a>(
     widget::container(
         widget::column::with_capacity(2)
             .spacing(4)
-            .push(widget::text::caption(role))
+            .push(widget::text::caption(role).size(caption_size))
             .push(content),
     )
     .class(cosmic::style::Container::Card)
