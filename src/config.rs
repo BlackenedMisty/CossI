@@ -141,6 +141,7 @@ pub const SYNTAX_THEMES: [&str; 6] = [
 ];
 
 /// Resolve the stored syntax theme name to an iced highlighter theme.
+#[allow(dead_code)]
 pub fn syntax_theme(name: &str, dark: bool) -> cosmic::iced::highlighter::Theme {
     use cosmic::iced::highlighter::Theme;
     match name {

@@ -17,9 +17,9 @@ use crate::tree::Tree;
 use crate::watcher::{self, FsWatcher};
 use cosmic::app::context_drawer;
 use cosmic::cosmic_config::CosmicConfigEntry;
-use cosmic::iced::{Alignment, Length, Subscription, keyboard, window};
+use cosmic::iced::{Alignment, Length, Subscription, window};
 use cosmic::prelude::*;
-use cosmic::widget::{self, Toast, about::About, icon, text_editor, toaster};
+use cosmic::widget::{self, Toast, about::About, icon, toaster};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -103,7 +103,7 @@ pub struct DisplayMessage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Select {
+pub enum Select {
     Theme,
     EmbeddingLane,
     Voice,
@@ -175,8 +175,6 @@ pub enum Message {
     PickSelect(usize),
     ToggleMenu(MenuId),
     PickMention(usize),
-    MentionUp,
-    MentionDown,
     MentionAccept,
     MentionCancel,
     AttachSelection,
@@ -674,7 +672,7 @@ impl cosmic::Application for AppModel {
     }
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
-        let mut header = widget::row::with_capacity(3)
+        let header = widget::row::with_capacity(3)
             .align_y(Alignment::Center)
             .spacing(8)
             .push(widget::icon(widget::icon::from_svg_bytes(APP_ICON)).size(22))
@@ -1006,7 +1004,7 @@ impl cosmic::Application for AppModel {
             Message::DialogSave => {
                 match self.pending_close.take() {
                     Some(PendingClose::Tab(index)) => {
-                        if self.save_tab(index) {
+                        if self.save_tab(index).is_ok() {
                             self.close_tab(index);
                         }
                     }
@@ -1808,22 +1806,6 @@ impl cosmic::Application for AppModel {
                 Task::none()
             }
 
-            Message::MentionUp => {
-                let len = self.mention_suggestions().len();
-                if len > 0 {
-                    self.mention_sel = (self.mention_sel + len - 1) % len;
-                }
-                Task::none()
-            }
-
-            Message::MentionDown => {
-                let len = self.mention_suggestions().len();
-                if len > 0 {
-                    self.mention_sel = (self.mention_sel + 1) % len;
-                }
-                Task::none()
-            }
-
             Message::PickMention(index) => {
                 self.mention_sel = index;
                 self.accept_mention();
@@ -2497,35 +2479,29 @@ impl AppModel {
         }
     }
 
-    fn save_tab(&mut self, index: usize) -> bool {
+    fn save_tab(&mut self, index: usize) -> Result<String, String> {
         let Some(tab) = self.tabs.get_mut(index) else {
-            return false;
+            return Err("no such tab".into());
         };
         let Some(doc) = tab.doc_mut() else {
-            return true;
+            return Ok(String::new());
         };
         let name = doc
             .path
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
-        match tab::save(doc) {
-            Ok(()) => {
-                self.toast(format!("Saved {name}"));
-                true
-            }
-            Err(why) => {
-                self.toast(format!("Save failed: {why}"));
-                false
-            }
-        }
+        tab::save(doc).map(|()| name).map_err(|why| why.to_string())
     }
 
     fn save_active(&mut self) -> Task<cosmic::Action<Message>> {
-        if let Some(index) = self.active {
-            let _ = self.save_tab(index);
+        let Some(index) = self.active else {
+            return Task::none();
+        };
+        match self.save_tab(index) {
+            Ok(name) => self.toast(format!("Saved {name}")),
+            Err(why) => self.toast(format!("Save failed: {why}")),
         }
-        Task::none()
     }
 
     fn close_tab(&mut self, index: usize) {
@@ -3170,17 +3146,20 @@ impl AppModel {
         }
 
         composer = composer.push(
-            widget::text_input("Message CossI…  (@ to attach a file)", &self.composer)
-                .on_input(Message::ComposerChanged)
-                .on_submit(|_| {
-                    if self.mention.is_some() {
-                        Message::MentionAccept
-                    } else {
-                        Message::SendChat
-                    }
-                })
-                .size(self.fs(14.0))
-                .width(Length::Fill),
+            widget::mouse_area(
+                widget::text_input("Message CossI…  (@ to attach a file)", &self.composer)
+                    .on_input(Message::ComposerChanged)
+                    .on_submit(|_| {
+                        if self.mention.is_some() {
+                            Message::MentionAccept
+                        } else {
+                            Message::SendChat
+                        }
+                    })
+                    .size(self.fs(14.0))
+                    .width(Length::Fill),
+            )
+            .on_press(Message::FocusComposer),
         );
 
         composer = composer.push(
@@ -3505,9 +3484,15 @@ impl AppModel {
         let voice_section = self.settings_section(
             "Voice",
             vec![
-                self.settings_row(
-                    "Speak replies",
-                    Some("Kokoro, fully local — no browser voice"),
+                self.settings_row_owned(
+                    "Speak replies".to_string(),
+                    Some(
+                        if voice::available() {
+                            "Kokoro ready — fully local, no browser voice".to_string()
+                        } else {
+                            "Kokoro engine not found (see RESUME.md)".to_string()
+                        },
+                    ),
                     widget::toggler(self.config.auto_speak)
                         .on_toggle(Message::ToggleAutoSpeak)
                         .into(),
@@ -3556,7 +3541,7 @@ impl AppModel {
                 self.settings_row(
                     "Index",
                     Some(match &self.rag {
-                        Some(index) => "Re-index after large changes",
+                        Some(_index) => "Re-index after large changes",
                         None => "No index yet for this project",
                     }),
                     widget::button::standard(match &self.rag {

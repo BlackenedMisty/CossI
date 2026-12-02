@@ -3,6 +3,8 @@
 Last commit when this was written: `51f3177`.
 Session ended at the user's request (power). Nothing is half-edited: `cargo build` is clean and the app runs.
 
+**Build is warning-free** (21 rustc warnings and 2 unused-dependency warnings cleaned; `anyhow` and `grep` removed).
+
 ## Run
 
 ```bash

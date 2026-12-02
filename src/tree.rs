@@ -154,6 +154,7 @@ impl Tree {
     }
 
     /// Reveal a path by expanding its ancestors.
+    #[allow(dead_code)]
     pub fn reveal(&mut self, target: &Path) {
         let mut ancestor = target.parent();
         let mut to_open = Vec::new();

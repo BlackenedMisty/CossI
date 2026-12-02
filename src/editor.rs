@@ -26,7 +26,6 @@ pub struct Buffer {
 #[derive(Default)]
 pub struct EditorState {
     pub scroll: usize,
-    pub hscroll: usize,
     pub focused: bool,
     pub hover: Option<(usize, f32)>,
 }
@@ -240,13 +239,6 @@ impl Buffer {
         } else {
             (self.cursor, anchor)
         })
-    }
-
-    fn line_in_selection(&self, line: usize) -> bool {
-        let Some((start, end)) = self.selection_range() else {
-            return false;
-        };
-        line >= start.0 && line <= end.0
     }
 
     pub fn undo(&mut self) {
@@ -529,8 +521,6 @@ pub fn view<'a>(
     extension: &str,
 ) -> Element<'a, Message> {
     let line_height = (font_size * 1.45).max(14.0);
-    let gutter_width = (buffer.lines.len().to_string().len() as f32 * font_size * 0.62 + 18.0)
-        .max(44.0);
 
     let start = state.scroll.min(buffer.lines.len().saturating_sub(1));
     let end = (start + rows).min(buffer.lines.len());
@@ -668,6 +658,3 @@ fn token_text(
     element.into()
 }
 
-pub fn visible_rows() -> usize {
-    40
-}

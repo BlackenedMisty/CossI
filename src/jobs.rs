@@ -2,6 +2,8 @@
 
 //! A tiny job tracker used by the status bar, toasts and desktop notifications.
 
+#![allow(dead_code)]
+
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

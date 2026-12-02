@@ -41,15 +41,6 @@ impl ChatMessage {
         }
     }
 
-    pub fn assistant(content: impl Into<String>) -> Self {
-        Self {
-            role: "assistant".into(),
-            content: content.into(),
-            tool_calls: None,
-            tool_name: None,
-        }
-    }
-
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: "system".into(),
