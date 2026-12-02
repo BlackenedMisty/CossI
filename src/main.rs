@@ -7,6 +7,7 @@ mod i18n;
 mod jobs;
 mod notify;
 mod ollama;
+mod rag;
 mod tab;
 mod tools;
 mod tree;
@@ -33,6 +34,11 @@ pub enum Command {
     Quit,
     /// List models on every configured lane.
     Lanes,
+    /// Build the retrieval index for a project.
+    Index {
+        /// Project directory (defaults to the current directory).
+        path: Option<std::path::PathBuf>,
+    },
     /// Send one prompt to a lane and stream the answer to stdout.
     Ask {
         /// Prompt text.
@@ -52,6 +58,7 @@ impl std::fmt::Display for Command {
             Self::Toggle => write!(f, "toggle"),
             Self::Quit => write!(f, "quit"),
             Self::Lanes => write!(f, "lanes"),
+            Self::Index { .. } => write!(f, "index"),
             Self::Ask { .. } => write!(f, "ask"),
         }
     }
@@ -105,6 +112,27 @@ fn main() -> cosmic::iced::Result {
                         }
                     }
                 });
+                return Ok(());
+            }
+            Command::Index { path } => {
+                let root = path.clone().unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_default()
+                });
+                let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+                match runtime.block_on(rag::build(
+                    root,
+                    config.cpu_endpoint.clone(),
+                    config.embedding_model.clone(),
+                    false,
+                )) {
+                    Ok(index) => println!(
+                        "indexed {} chunks, {} dims, {} files",
+                        index.chunks.len(),
+                        index.dims,
+                        index.dir.display()
+                    ),
+                    Err(why) => eprintln!("error: {why}"),
+                }
                 return Ok(());
             }
             Command::Ask { prompt, model, lane } => {

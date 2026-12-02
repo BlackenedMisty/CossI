@@ -6,6 +6,7 @@ use crate::db::{Db, project_key};
 use crate::config::{self, CloseAction, Config, NotifyPolicy, SYNTAX_THEMES, ThemeChoice};
 use crate::jobs::{JobKind, Jobs};
 use crate::notify;
+use crate::rag;
 use crate::ollama::{self, ChatMessage, ChatRequest, RemoteModel, ToolCall};
 use crate::tab::{self, Tab};
 use crate::tools;
@@ -66,6 +67,8 @@ pub struct AppModel {
     wire: Vec<ChatMessage>,
     tool_rounds: u8,
     tools_enabled: bool,
+    rag: Option<rag::RagIndex>,
+    index_job: Option<u64>,
     selftest: bool,
 }
 
@@ -160,6 +163,8 @@ pub enum Message {
     ChatDelta(String),
     ChatToolCalls(Vec<ToolCall>),
     ToggleTools,
+    IndexProject,
+    RagBuilt(Result<rag::RagIndex, String>),
     ChatDone,
     ChatError(String),
     FetchModels,
@@ -194,6 +199,7 @@ pub enum MenuAction {
     ThemeDark,
     ThemeLight,
     Settings,
+    IndexProject,
     About,
     Repository,
     Quit,
@@ -211,6 +217,7 @@ impl MenuAction {
             Self::ThemeDark => Message::SetTheme(1),
             Self::ThemeLight => Message::SetTheme(2),
             Self::Settings => Message::OpenSettings,
+            Self::IndexProject => Message::IndexProject,
             Self::About => Message::OpenAbout,
             Self::Repository => Message::OpenLink(REPOSITORY.to_string()),
             Self::Quit => Message::Quit,
@@ -334,6 +341,8 @@ impl cosmic::Application for AppModel {
             wire: Vec::new(),
             tool_rounds: 0,
             tools_enabled: true,
+            rag: None,
+            index_job: None,
             selftest: std::env::var("COSSI_SELFTEST").is_ok(),
         };
 
@@ -342,6 +351,7 @@ impl cosmic::Application for AppModel {
         if let Some(root) = app.project.clone() {
             let key = project_key(&root);
             app.project_files = collect_files(&root);
+            app.rag = rag::load(&root);
             if let Some(db) = &app.db {
                 db.touch_project(&key);
                 for (role, content) in db.messages(&key) {
@@ -882,6 +892,59 @@ impl cosmic::Application for AppModel {
                 Task::none()
             }
 
+            Message::IndexProject => {
+                let Some(root) = self.project.clone() else {
+                    return self.toast("Open a project before indexing");
+                };
+                let id = self.jobs.start(JobKind::Index, "Indexing project");
+                self.index_job = Some(id);
+                let endpoint = self.config.cpu_endpoint.clone();
+                let model = self.config.embedding_model.clone();
+                let task = self.toast("Indexing project — this runs in the background");
+                let build = Task::perform(
+                    rag::build(root, endpoint, model, false),
+                    Message::RagBuilt,
+                )
+                .map(cosmic::Action::App);
+                Task::batch([task, build])
+            }
+
+            Message::RagBuilt(result) => {
+                let job = self.index_job.take();
+                match result {
+                    Ok(index) => {
+                        let chunks = index.chunks.len();
+                        self.rag = Some(index);
+                        if let Some(id) = job {
+                            self.jobs.finish(id, format!("{chunks} chunks"));
+                        }
+                        self.jobs.prune();
+                        if self.config.notify_jobs
+                            && notify::allowed(self.config.notify_policy, self.focused)
+                        {
+                            notify::send(
+                                "CossI — index ready",
+                                &format!("{chunks} chunks indexed"),
+                                false,
+                            );
+                        }
+                        self.toast(format!("Indexed {chunks} chunks"))
+                    }
+                    Err(why) => {
+                        if let Some(id) = job {
+                            self.jobs.fail(id, why.clone());
+                        }
+                        self.jobs.prune();
+                        if self.config.notify_jobs
+                            && notify::allowed(self.config.notify_policy, self.focused)
+                        {
+                            notify::send("CossI — indexing failed", &why, true);
+                        }
+                        self.toast(format!("Indexing failed: {why}"))
+                    }
+                }
+            }
+
             Message::ToggleTools => {
                 self.tools_enabled = !self.tools_enabled;
                 self.toast(if self.tools_enabled {
@@ -920,7 +983,11 @@ impl cosmic::Application for AppModel {
                 for call in &calls {
                     let name = call.function.name.clone();
                     let args = call.function.arguments.clone();
-                    let result = tools::execute(&root, &name, &args);
+                    let result = if name == "rag.search" {
+                        self.rag_search(&args)
+                    } else {
+                        tools::execute(&root, &name, &args)
+                    };
                     let preview: String = result.lines().take(6).collect::<Vec<_>>().join("\n");
                     self.messages.push(DisplayMessage {
                         role: Role::Tool,
@@ -1354,6 +1421,49 @@ impl AppModel {
         }
     }
 
+    fn rag_search(&self, args: &serde_json::Value) -> String {
+        let Some(index) = &self.rag else {
+            return "No project index yet. Tell the owner to run View → Index project.".into();
+        };
+        let query = args
+            .get("query")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if query.is_empty() {
+            return "error: query is required".into();
+        }
+        let k = args
+            .get("top_k")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(4)
+            .clamp(1, 10) as usize;
+
+        let vector = match rag::embed_blocking(
+            &self.config.cpu_endpoint,
+            &self.config.embedding_model,
+            query,
+        ) {
+            Ok(vector) => vector,
+            Err(why) => return format!("error: embedding failed ({why})"),
+        };
+
+        let hits = rag::search_with(index, &vector, query, k);
+        if hits.is_empty() {
+            return "no matches".into();
+        }
+
+        let mut out = String::new();
+        for (score, slot) in hits {
+            let chunk = &index.chunks[slot];
+            let snippet: String = chunk.text.chars().take(600).collect();
+            out.push_str(&format!(
+                "{}:{}-{} ({score:.2})\n{}\n\n",
+                chunk.path, chunk.start_line, chunk.end_line, snippet
+            ));
+        }
+        out
+    }
+
     fn maybe_selftest(&mut self) -> Task<cosmic::Action<Message>> {
         if !self.selftest
             || !self.messages.is_empty()
@@ -1726,6 +1836,8 @@ impl AppModel {
                 MenuEntry::Action("Light theme", MenuAction::ThemeLight),
                 MenuEntry::Divider,
                 MenuEntry::Action("Settings", MenuAction::Settings),
+                MenuEntry::Divider,
+                MenuEntry::Action("Index project", MenuAction::IndexProject),
             ],
             MenuId::Help => vec![
                 MenuEntry::Action("About CossI", MenuAction::About),
@@ -2307,6 +2419,13 @@ impl AppModel {
                 .push(widget::text::caption(path).size(self.fs(12.0)))
                 .push(widget::space::horizontal())
                 .push(widget::text::caption(changes).size(self.fs(12.0)))
+                .push(
+                    widget::text::caption(match &self.rag {
+                        Some(index) => format!("index: {} chunks", index.chunks.len()),
+                        None => "index: none".to_string(),
+                    })
+                    .size(self.fs(12.0)),
+                )
                 .push(widget::text::caption(jobs).size(self.fs(12.0)))
                 .push(widget::text::caption(format!(
                     "theme: {}",

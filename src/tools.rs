@@ -43,6 +43,21 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "rag.search",
+                "description": "Semantic search over the project index. Use it to find relevant code by meaning when you do not know the file name.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "What you are looking for"},
+                        "top_k": {"type": "integer", "description": "How many hits, 1-10 (default 4)"}
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "search.text",
                 "description": "Search for a case-insensitive text fragment across project files. Returns path:line matches.",
                 "parameters": {
