@@ -43,6 +43,8 @@ pub struct AppModel {
     tabs: Vec<Tab>,
     active: Option<usize>,
     pending_close: Option<PendingClose>,
+    open_select: Option<Select>,
+    open_menu: Option<MenuId>,
     composer: String,
     resizing: Option<Side>,
     window_width: f32,
@@ -66,6 +68,16 @@ pub struct DisplayMessage {
     pub role: Role,
     pub content: String,
     pub items: Vec<cosmic::widget::markdown::Item>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Select {
+    Theme,
+    Syntax,
+    CloseAction,
+    Policy,
+    Lane,
+    Model,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +123,11 @@ pub enum Message {
     DialogSave,
     DialogDiscard,
     DialogCancel,
+    ToggleSelect(Select),
+    PickSelect(usize),
+    ToggleMenu(MenuId),
+    CloseMenu,
+    MenuSelect(MenuAction),
     SaveDoc,
     CloseDoc(usize),
     ActivateDoc(usize),
@@ -159,10 +176,8 @@ pub enum MenuAction {
     Quit,
 }
 
-impl cosmic::widget::menu::action::MenuAction for MenuAction {
-    type Message = Message;
-
-    fn message(&self) -> Message {
+impl MenuAction {
+    fn to_message(self) -> Message {
         match self {
             Self::Save => Message::SaveDoc,
             Self::SelectAll => Message::SelectAll,
@@ -178,6 +193,19 @@ impl cosmic::widget::menu::action::MenuAction for MenuAction {
             Self::Quit => Message::Quit,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuId {
+    File,
+    Edit,
+    View,
+    Help,
+}
+
+enum MenuEntry {
+    Action(&'static str, MenuAction),
+    Divider,
 }
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -206,7 +234,7 @@ impl cosmic::Application for AppModel {
         mut core: cosmic::Core,
         flags: Self::Flags,
     ) -> (Self, Task<cosmic::Action<Self::Message>>) {
-        core.set_header_title("CossI".to_string());
+        core.set_header_title(String::new());
 
         let config = config::load();
         let cfg_handle = config::handle();
@@ -262,6 +290,8 @@ impl cosmic::Application for AppModel {
             tabs: Vec::new(),
             active: None,
             pending_close: None,
+            open_select: None,
+            open_menu: None,
             composer: String::new(),
             resizing: None,
             window_width: 1440.0,
@@ -371,6 +401,14 @@ impl cosmic::Application for AppModel {
                 )
                 .into(),
         )
+    }
+
+    fn header_center(&self) -> Vec<Element<'_, Self::Message>> {
+        vec![
+            widget::text::title4("CossI")
+                .size(self.fs(16.0))
+                .into(),
+        ]
     }
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
@@ -885,6 +923,54 @@ impl cosmic::Application for AppModel {
                 Task::none()
             }
 
+            Message::ToggleMenu(id) => {
+                self.open_menu = if self.open_menu == Some(id) {
+                    None
+                } else {
+                    Some(id)
+                };
+                Task::none()
+            }
+
+            Message::CloseMenu => {
+                self.open_menu = None;
+                Task::none()
+            }
+
+            Message::MenuSelect(action) => {
+                self.open_menu = None;
+                self.update(action.to_message())
+            }
+
+            Message::ToggleSelect(select) => {
+                self.open_select = if self.open_select == Some(select) {
+                    None
+                } else {
+                    Some(select)
+                };
+                Task::none()
+            }
+
+            Message::PickSelect(index) => {
+                let selected = self.open_select.take();
+                match selected {
+                    Some(Select::Theme) => return self.update(Message::SetTheme(index)),
+                    Some(Select::Syntax) => {
+                        return self.update(Message::SetSyntaxTheme(index));
+                    }
+                    Some(Select::CloseAction) => {
+                        return self.update(Message::SetCloseAction(index));
+                    }
+                    Some(Select::Policy) => {
+                        return self.update(Message::SetNotifyPolicy(index));
+                    }
+                    Some(Select::Lane) => return self.update(Message::SetLane(index)),
+                    Some(Select::Model) => return self.update(Message::SetModel(index)),
+                    None => {}
+                }
+                Task::none()
+            }
+
             Message::ComposerChanged(value) => {
                 self.composer = value;
                 Task::none()
@@ -1132,70 +1218,139 @@ impl AppModel {
         (base * self.config.ui_scale).clamp(8.0, 48.0)
     }
 
+    /// A scaled replacement for `widget::dropdown`, whose value text is fixed
+    /// at 14 px by libcosmic and does not follow the app text size.
+    fn select(
+        &self,
+        id: Select,
+        options: Vec<String>,
+        selected: usize,
+    ) -> Element<'static, Message> {
+        let size = self.fs(13.0);
+        let current = options.get(selected).cloned().unwrap_or_default();
+
+        let button = widget::button::custom(
+            widget::row::with_capacity(2)
+                .align_y(Alignment::Center)
+                .spacing(6)
+                .push(widget::text(current).size(size))
+                .push(
+                    widget::icon(icon::from_name("pan-down-symbolic").into())
+                        .size(self.fs(12.0) as u16),
+                ),
+        )
+        .class(cosmic::style::Button::Standard)
+        .on_press(Message::ToggleSelect(id));
+
+        let mut column = widget::column::with_capacity(options.len() + 1)
+            .spacing(2)
+            .push(button);
+
+        if self.open_select == Some(id) {
+            for (index, option) in options.into_iter().enumerate() {
+                column = column.push(
+                    widget::button::custom(widget::text(option).size(size))
+                        .width(Length::Fill)
+                        .class(if index == selected {
+                            cosmic::style::Button::Suggested
+                        } else {
+                            cosmic::style::Button::Text
+                        })
+                        .on_press(Message::PickSelect(index)),
+                );
+            }
+        }
+
+        column.into()
+    }
+
     fn menu_bar(&self) -> Element<'_, Message> {
-        use cosmic::widget::menu;
+        let roots = [
+            (MenuId::File, "File"),
+            (MenuId::Edit, "Edit"),
+            (MenuId::View, "View"),
+            (MenuId::Help, "Help"),
+        ];
 
-        let size = self.fs(14.0);
-        let root = |label: &'static str| {
-            widget::button::custom(widget::text(label).size(size))
+        let mut row = widget::row::with_capacity(4).spacing(2);
+
+        for (id, label) in roots {
+            let button = widget::button::custom(widget::text(label).size(self.fs(14.0)))
                 .class(cosmic::style::Button::MenuRoot)
-        };
-        let binds: HashMap<menu::KeyBind, MenuAction> = HashMap::new();
+                .on_press(Message::ToggleMenu(id));
 
-        let file = menu::Tree::with_children(
-            Element::<Message>::from(root("File")),
-            menu::items(
-                &binds,
-                vec![
-                    menu::Item::Button("Save", None, MenuAction::Save),
-                    menu::Item::Divider,
-                    menu::Item::Button("Close tab", None, MenuAction::CloseTab),
-                    menu::Item::Divider,
-                    menu::Item::Button("Quit", None, MenuAction::Quit),
-                ],
-            ),
-        );
+            let element: Element<'_, Message> = if self.open_menu == Some(id) {
+                widget::popover(button)
+                    .position(widget::popover::Position::Bottom)
+                    .popup(self.menu_panel(id))
+                    .on_close(Message::CloseMenu)
+                    .into()
+            } else {
+                button.into()
+            };
 
-        let edit = menu::Tree::with_children(
-            Element::<Message>::from(root("Edit")),
-            menu::items(
-                &binds,
-                vec![
-                    menu::Item::Button("Save", None, MenuAction::Save),
-                    menu::Item::Button("Select all", None, MenuAction::SelectAll),
-                ],
-            ),
-        );
+            row = row.push(element);
+        }
 
-        let view = menu::Tree::with_children(
-            Element::<Message>::from(root("View")),
-            menu::items(
-                &binds,
-                vec![
-                    menu::Item::Button("Explorer", None, MenuAction::ToggleExplorer),
-                    menu::Item::Button("Chat", None, MenuAction::ToggleChat),
-                    menu::Item::Divider,
-                    menu::Item::Button("System theme", None, MenuAction::ThemeSystem),
-                    menu::Item::Button("Dark theme", None, MenuAction::ThemeDark),
-                    menu::Item::Button("Light theme", None, MenuAction::ThemeLight),
-                    menu::Item::Divider,
-                    menu::Item::Button("Settings", None, MenuAction::Settings),
-                ],
-            ),
-        );
+        row.into()
+    }
 
-        let help = menu::Tree::with_children(
-            Element::<Message>::from(root("Help")),
-            menu::items(
-                &binds,
-                vec![
-                    menu::Item::Button("About CossI", None, MenuAction::About),
-                    menu::Item::Button("Repository", None, MenuAction::Repository),
-                ],
-            ),
-        );
+    fn menu_entries(id: MenuId) -> Vec<MenuEntry> {
+        match id {
+            MenuId::File => vec![
+                MenuEntry::Action("Save", MenuAction::Save),
+                MenuEntry::Divider,
+                MenuEntry::Action("Close tab", MenuAction::CloseTab),
+                MenuEntry::Divider,
+                MenuEntry::Action("Quit", MenuAction::Quit),
+            ],
+            MenuId::Edit => vec![
+                MenuEntry::Action("Save", MenuAction::Save),
+                MenuEntry::Action("Select all", MenuAction::SelectAll),
+            ],
+            MenuId::View => vec![
+                MenuEntry::Action("Explorer", MenuAction::ToggleExplorer),
+                MenuEntry::Action("Chat", MenuAction::ToggleChat),
+                MenuEntry::Divider,
+                MenuEntry::Action("System theme", MenuAction::ThemeSystem),
+                MenuEntry::Action("Dark theme", MenuAction::ThemeDark),
+                MenuEntry::Action("Light theme", MenuAction::ThemeLight),
+                MenuEntry::Divider,
+                MenuEntry::Action("Settings", MenuAction::Settings),
+            ],
+            MenuId::Help => vec![
+                MenuEntry::Action("About CossI", MenuAction::About),
+                MenuEntry::Action("Repository", MenuAction::Repository),
+            ],
+        }
+    }
 
-        menu::bar(vec![file, edit, view, help]).into()
+    fn menu_panel(&self, id: MenuId) -> Element<'static, Message> {
+        let size = self.fs(13.0);
+        let mut column = widget::column::with_capacity(8)
+            .spacing(2)
+            .padding(6)
+            .width(Length::Fixed(230.0));
+
+        for entry in Self::menu_entries(id) {
+            match entry {
+                MenuEntry::Divider => {
+                    column = column.push(widget::divider::horizontal::light());
+                }
+                MenuEntry::Action(label, action) => {
+                    column = column.push(
+                        widget::button::custom(widget::text(label).size(size))
+                            .width(Length::Fill)
+                            .class(cosmic::style::Button::MenuItem)
+                            .on_press(Message::MenuSelect(action)),
+                    );
+                }
+            }
+        }
+
+        widget::container(column)
+            .class(cosmic::style::Container::Card)
+            .into()
     }
 
     fn explorer_pane(&self) -> Element<'_, Message> {
@@ -1478,8 +1633,16 @@ impl AppModel {
         let pickers = widget::row::with_capacity(3)
             .align_y(Alignment::Center)
             .spacing(6)
-            .push(widget::dropdown(lanes, lane_index, Message::SetLane))
-            .push(widget::dropdown(model_names, model_index, Message::SetModel))
+            .push(self.select(
+                Select::Lane,
+                lanes,
+                lane_index.unwrap_or(0),
+            ))
+            .push(self.select(
+                Select::Model,
+                model_names,
+                model_index.unwrap_or(0),
+            ))
             .push(
                 widget::button::icon(icon::from_name("view-refresh-symbolic"))
                     .on_press(Message::FetchModels)
@@ -1698,12 +1861,7 @@ impl AppModel {
                 self.settings_row(
                     "Theme",
                     Some("System follows your COSMIC light/dark setting"),
-                    widget::dropdown(
-                        theme_options,
-                        Some(self.config.theme.index()),
-                        Message::SetTheme,
-                    )
-                    .into(),
+                    self.select(Select::Theme, theme_options, self.config.theme.index()),
                 ),
                 self.settings_row(
                     "App text size",
@@ -1733,8 +1891,7 @@ impl AppModel {
                 self.settings_row(
                     "Syntax colours",
                     Some("Code highlighting palette"),
-                    widget::dropdown(syntax_options, Some(syntax_index), Message::SetSyntaxTheme)
-                        .into(),
+                    self.select(Select::Syntax, syntax_options, syntax_index),
                 ),
             ],
         );
@@ -1745,12 +1902,11 @@ impl AppModel {
                 self.settings_row(
                     "Close button",
                     Some("Hide keeps CossI running and watching the project"),
-                    widget::dropdown(
+                    self.select(
+                        Select::CloseAction,
                         close_options,
-                        Some(self.config.close_action.index()),
-                        Message::SetCloseAction,
-                    )
-                    .into(),
+                        self.config.close_action.index(),
+                    ),
                 ),
                 self.settings_row(
                     "Notifications",
@@ -1768,12 +1924,11 @@ impl AppModel {
                 self.settings_row(
                     "Policy",
                     None,
-                    widget::dropdown(
+                    self.select(
+                        Select::Policy,
                         policy_options,
-                        Some(self.config.notify_policy.index()),
-                        Message::SetNotifyPolicy,
-                    )
-                    .into(),
+                        self.config.notify_policy.index(),
+                    ),
                 ),
                 self.settings_row(
                     "AI replies",
