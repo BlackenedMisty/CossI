@@ -2,7 +2,7 @@
 
 //! Tabs hosted by the centre pane: code documents and image previews.
 
-use cosmic::widget::text_editor;
+use crate::editor;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -12,7 +12,7 @@ const IMAGE_EXTS: [&str; 7] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "svg"
 
 pub struct Doc {
     pub path: PathBuf,
-    pub content: text_editor::Content<cosmic::Renderer>,
+    pub buffer: editor::Buffer,
     pub dirty: bool,
     pub mtime: Option<SystemTime>,
 }
@@ -96,7 +96,7 @@ pub fn load(path: &Path) -> Result<Tab, String> {
     Ok(Tab::Code {
         doc: Doc {
             path: path.to_path_buf(),
-            content: text_editor::Content::<cosmic::Renderer>::with_text(&text),
+            buffer: editor::Buffer::from_text(&text),
             dirty: false,
             mtime: meta.modified().ok(),
         },
@@ -112,7 +112,7 @@ pub fn is_image(path: &Path) -> bool {
 
 /// Save a code document.
 pub fn save(doc: &mut Doc) -> Result<(), String> {
-    std::fs::write(&doc.path, doc.content.text()).map_err(|why| why.to_string())?;
+    std::fs::write(&doc.path, doc.buffer.text()).map_err(|why| why.to_string())?;
     doc.dirty = false;
     doc.mtime = std::fs::metadata(&doc.path)
         .ok()
@@ -133,7 +133,7 @@ pub fn reload_if_clean(doc: &mut Doc) {
         return;
     }
     if let Ok(text) = std::fs::read_to_string(&doc.path) {
-        doc.content = text_editor::Content::<cosmic::Renderer>::with_text(&text);
+        doc.buffer = editor::Buffer::from_text(&text);
         doc.mtime = mtime;
     }
 }

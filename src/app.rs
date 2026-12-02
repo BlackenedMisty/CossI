@@ -3,6 +3,7 @@
 //! CossI application shell: explorer, editor, chat dock and settings.
 
 use crate::db::{Db, project_key};
+use crate::editor::{self, EditorState};
 use crate::config::{self, CloseAction, Config, NotifyPolicy, SYNTAX_THEMES, ThemeChoice};
 use crate::jobs::{JobKind, Jobs};
 use crate::notify;
@@ -59,6 +60,7 @@ pub struct AppModel {
     mention_sel: usize,
     resizing: Option<Side>,
     window_width: f32,
+    window_height: f32,
     chat_tx: Option<mpsc::Sender<ChatRequest>>,
     messages: Vec<DisplayMessage>,
     lane_models: Vec<Vec<RemoteModel>>,
@@ -72,6 +74,7 @@ pub struct AppModel {
     pending_tools: Option<PendingTools>,
     pending_write: Option<tools::WritePlan>,
     editor_dialog: Option<EditorDialog>,
+    editor_state: EditorState,
     cursor: (usize, usize),
     rag: Option<rag::RagIndex>,
     index_job: Option<u64>,
@@ -157,7 +160,6 @@ pub enum Message {
     ToggleDir(PathBuf),
     OpenFile(PathBuf),
     ReloadProject,
-    EditorAction(text_editor::Action),
     SelectAll,
     CloseTab,
     NextTab,
@@ -192,6 +194,12 @@ pub enum Message {
     ToggleTools,
     ApproveWrite,
     OpenGoToLine,
+    EditorKey(cosmic::iced::keyboard::Event),
+    EditorWheel(i32),
+    EditorClick(usize),
+    EditorHover(usize, f32),
+    FocusEditor,
+    FocusComposer,
     OpenFind,
     DialogGoToChanged(String),
     DialogFindChanged(String),
@@ -381,6 +389,7 @@ impl cosmic::Application for AppModel {
             mention_sel: 0,
             resizing: None,
             window_width: 1440.0,
+            window_height: 900.0,
             chat_tx: None,
             messages: Vec::new(),
             lane_models: vec![Vec::new(), Vec::new(), Vec::new()],
@@ -394,6 +403,7 @@ impl cosmic::Application for AppModel {
             pending_tools: None,
             pending_write: None,
             editor_dialog: None,
+            editor_state: EditorState::default(),
             cursor: (1, 1),
             rag: None,
             index_job: None,
@@ -680,6 +690,7 @@ impl cosmic::Application for AppModel {
             }),
             cosmic::iced::time::every(Duration::from_millis(600)).map(|_| Message::PollWatcher),
             cosmic::iced::event::listen_with(key_handler),
+            cosmic::iced::event::listen_with(wheel_handler),
             Subscription::run(ollama::service).map(|event| match event {
                 ollama::Event::Ready(tx) => Message::ChatReady(tx),
                 ollama::Event::Delta(delta) => Message::ChatDelta(delta),
@@ -695,8 +706,9 @@ impl cosmic::Application for AppModel {
         Subscription::batch(subscriptions)
     }
 
-    fn on_window_resize(&mut self, _id: window::Id, width: f32, _height: f32) {
+    fn on_window_resize(&mut self, _id: window::Id, width: f32, height: f32) {
         self.window_width = width;
+        self.window_height = height;
     }
 
     fn on_close_requested(&self, _id: window::Id) -> Option<Self::Message> {
@@ -894,23 +906,6 @@ impl cosmic::Application for AppModel {
 
             Message::ReloadProject => self.reload_project(),
 
-            Message::EditorAction(action) => {
-                if let Some(index) = self.active
-                    && let Some(doc) = self
-                        .tabs
-                        .get_mut(index)
-                        .and_then(Tab::doc_mut)
-                {
-                    if action.is_edit() {
-                        doc.dirty = true;
-                    }
-                    doc.content.perform(action);
-                    let cursor = doc.content.cursor();
-                    self.cursor = (cursor.position.line + 1, cursor.position.column + 1);
-                }
-                Task::none()
-            }
-
             Message::SaveDoc => self.save_active(),
 
             Message::SelectAll => {
@@ -920,7 +915,7 @@ impl cosmic::Application for AppModel {
                         .get_mut(index)
                         .and_then(Tab::doc_mut)
                 {
-                    doc.content.perform(text_editor::Action::SelectAll);
+                    doc.buffer.select_all();
                 }
                 Task::none()
             }
@@ -1046,6 +1041,90 @@ impl cosmic::Application for AppModel {
                 Task::none()
             }
 
+            Message::EditorKey(event) => {
+                if !self.editor_state.focused {
+                    return Task::none();
+                }
+                let rows = self.editor_rows();
+                let Some(index) = self.active else {
+                    return Task::none();
+                };
+                let is_code = self
+                    .tabs
+                    .get(index)
+                    .map(Tab::is_code)
+                    .unwrap_or(false);
+                if !is_code {
+                    return Task::none();
+                }
+                let Some(doc) = self.tabs.get_mut(index).and_then(Tab::doc_mut) else {
+                    return Task::none();
+                };
+                let changed = editor::handle_key(
+                    &mut doc.buffer,
+                    &mut self.editor_state,
+                    &event,
+                    rows,
+                );
+                if changed {
+                    doc.dirty = true;
+                }
+                self.cursor = (
+                    doc.buffer.cursor.0 + 1,
+                    doc.buffer.cursor.1 + 1,
+                );
+                editor::keep_visible(&doc.buffer, &mut self.editor_state, rows);
+                Task::none()
+            }
+
+            Message::EditorWheel(delta) => {
+                if self.editor_state.focused {
+                    let rows = self.editor_rows();
+                    let max = self
+                        .active
+                        .and_then(|index| self.tabs.get(index))
+                        .and_then(Tab::doc)
+                        .map(|doc| doc.buffer.line_count().saturating_sub(rows))
+                        .unwrap_or(0);
+                    let next = (self.editor_state.scroll as i32 + delta).clamp(0, max as i32);
+                    self.editor_state.scroll = next as usize;
+                }
+                Task::none()
+            }
+
+            Message::EditorHover(line, x) => {
+                self.editor_state.hover = Some((line, x));
+                Task::none()
+            }
+
+            Message::EditorClick(line) => {
+                self.editor_state.focused = true;
+                let width = self.fs(self.config.editor_font_size) * 0.6;
+                let column = match self.editor_state.hover {
+                    Some((hover_line, x)) if hover_line == line => {
+                        ((x - 8.0).max(0.0) / width) as usize
+                    }
+                    _ => 0,
+                };
+                if let Some(index) = self.active
+                    && let Some(doc) = self.tabs.get_mut(index).and_then(Tab::doc_mut)
+                {
+                    doc.buffer.click(line, column);
+                    self.cursor = (doc.buffer.cursor.0 + 1, doc.buffer.cursor.1 + 1);
+                }
+                Task::none()
+            }
+
+            Message::FocusEditor => {
+                self.editor_state.focused = true;
+                Task::none()
+            }
+
+            Message::FocusComposer => {
+                self.editor_state.focused = false;
+                Task::none()
+            }
+
             Message::OpenFind => {
                 self.editor_dialog = Some(EditorDialog::Find {
                     find: String::new(),
@@ -1095,18 +1174,15 @@ impl cosmic::Application for AppModel {
                 let Some(index) = self.active else {
                     return Task::none();
                 };
+                let rows = self.editor_rows();
                 let Some(doc) = self.tabs.get_mut(index).and_then(Tab::doc_mut) else {
                     return Task::none();
                 };
-                let total = doc.content.text().lines().count().max(1);
+                let total = doc.buffer.line_count().max(1);
                 let target = line.clamp(1, total);
-                doc.content
-                    .perform(text_editor::Action::Move(text_editor::Motion::DocumentStart));
-                for _ in 1..target {
-                    doc.content
-                        .perform(text_editor::Action::Move(text_editor::Motion::Down));
-                }
+                doc.buffer.goto_line(target);
                 self.cursor = (target, 1);
+                editor::keep_visible(&doc.buffer, &mut self.editor_state, rows);
                 self.editor_dialog = None;
                 Task::none()
             }
@@ -1127,26 +1203,18 @@ impl cosmic::Application for AppModel {
                     return Task::none();
                 };
 
-                let text = doc.content.text();
-                let count = text.matches(&find).count();
+                let count = if matches!(message, Message::DialogReplaceAll) {
+                    doc.buffer.replace_all(&find, &replace)
+                } else {
+                    doc.buffer.replace_first(&find, &replace)
+                };
                 if count == 0 {
                     if let Some(EditorDialog::Find { status, .. }) = &mut self.editor_dialog {
                         *status = Some("No matches".into());
                     }
                     return Task::none();
                 }
-
-                if matches!(message, Message::DialogReplaceAll) {
-                    let updated = text.replace(&find, &replace);
-                    doc.content =
-                        text_editor::Content::<cosmic::Renderer>::with_text(&updated);
-                    doc.dirty = true;
-                } else {
-                    let updated = text.replacen(&find, &replace, 1);
-                    doc.content =
-                        text_editor::Content::<cosmic::Renderer>::with_text(&updated);
-                    doc.dirty = true;
-                }
+                doc.dirty = true;
 
                 if let Some(EditorDialog::Find { status, .. }) = &mut self.editor_dialog {
                     *status = Some(format!("{count} match(es)"));
@@ -1586,7 +1654,7 @@ impl cosmic::Application for AppModel {
                     .and_then(|index| self.tabs.get(index))
                     .and_then(Tab::doc)
                     .and_then(|doc| {
-                        doc.content.selection().map(|text| {
+                        doc.buffer.selection_text().map(|text| {
                             (
                                 doc.path
                                     .file_name()
@@ -1855,6 +1923,11 @@ impl AppModel {
         } else {
             names
         }
+    }
+
+    fn editor_rows(&self) -> usize {
+        let line_height = (self.fs(self.config.editor_font_size) * 1.45).max(14.0);
+        (((self.window_height - 200.0) / line_height).floor() as usize).clamp(8, 200)
     }
 
     fn embedding_endpoint(&self) -> String {
@@ -2531,20 +2604,21 @@ impl AppModel {
 
         let (header_right, body): (Option<Element<Message>>, Element<Message>) = match tab {
             Tab::Code { doc } => {
-                let token = doc
+                let extension = doc
                     .path
                     .extension()
                     .and_then(|ext| ext.to_str())
-                    .unwrap_or("txt");
-                let theme = config::syntax_theme(&self.config.syntax_theme, self.is_dark());
+                    .unwrap_or("txt")
+                    .to_string();
 
-                let editor = cosmic::iced::widget::TextEditor::new(&doc.content)
-                    .on_action(Message::EditorAction)
-                    .font(cosmic::font::mono())
-                    .size(self.fs(self.config.editor_font_size))
-                    .highlight(token, theme)
-                    .height(Length::Fill)
-                    .padding(12);
+                let view = editor::view(
+                    &doc.buffer,
+                    &self.editor_state,
+                    self.fs(self.config.editor_font_size),
+                    self.editor_rows(),
+                    self.is_dark(),
+                    &extension,
+                );
 
                 (
                     Some(
@@ -2553,7 +2627,9 @@ impl AppModel {
                             .tooltip("Save (Ctrl+S)")
                             .into(),
                     ),
-                    editor.into(),
+                    widget::mouse_area(view)
+                        .on_press(Message::FocusEditor)
+                        .into(),
                 )
             }
             Tab::Image { handle, .. } => (
@@ -3317,12 +3393,20 @@ fn key_handler(
     };
 
     if !modifiers.command() {
-        return match key {
-            keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Message::MentionCancel),
-            keyboard::Key::Named(keyboard::key::Named::ArrowUp) => Some(Message::MentionUp),
-            keyboard::Key::Named(keyboard::key::Named::ArrowDown) => Some(Message::MentionDown),
-            _ => None,
-        };
+        if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
+            return Some(Message::MentionCancel);
+        }
+        return Some(Message::EditorKey(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        }));
     }
 
     match key {
@@ -3332,8 +3416,22 @@ fn key_handler(
             "f" => Some(Message::OpenFind),
             "g" => Some(Message::OpenGoToLine),
             other => {
-                let digit = other.chars().next()?.to_digit(10)?;
-                (1..=9).contains(&digit).then_some(Message::ActivateDoc(digit as usize - 1))
+                if let Some(digit) = other.chars().next().and_then(|c| c.to_digit(10))
+                    && (1..=9).contains(&digit)
+                {
+                    return Some(Message::ActivateDoc(digit as usize - 1));
+                }
+                Some(Message::EditorKey(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Character(character.clone()),
+                    modified_key: keyboard::Key::Character(character.clone()),
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers,
+                    text: None,
+                    repeat: false,
+                }))
             }
         },
         keyboard::Key::Named(keyboard::key::Named::Tab) => Some(if modifiers.shift() {
@@ -3343,6 +3441,26 @@ fn key_handler(
         }),
         _ => None,
     }
+}
+
+/// Wheel events scroll the editor when it has focus.
+fn wheel_handler(
+    event: cosmic::iced::Event,
+    _status: cosmic::iced::event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    use cosmic::iced::mouse;
+
+    let cosmic::iced::Event::Mouse(mouse::Event::WheelScrolled { delta }) = event else {
+        return None;
+    };
+
+    let lines = match delta {
+        mouse::ScrollDelta::Lines { y, .. } => (y * 3.0) as i32,
+        mouse::ScrollDelta::Pixels { y, .. } => (y / 20.0) as i32,
+    };
+
+    (lines != 0).then_some(Message::EditorWheel(-lines))
 }
 
 /// Pointer tracking used while a panel divider is being dragged.

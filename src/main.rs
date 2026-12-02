@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod db;
+mod editor;
 mod i18n;
 mod jobs;
 mod notify;
