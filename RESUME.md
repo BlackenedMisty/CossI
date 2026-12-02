@@ -46,8 +46,8 @@ cossi toggle                      # restore a hidden window
    system prompt), chat-header assistant picker. Selecting an assistant applies its model/lane/params/tools/voice,
    and write tools are disabled unless its policy is "write".
 2. ~~**Image panel**~~ — done: fit / 100 % / zoom in-out (10 %–800 %), scrollable at zoom, dimensions from the PNG/JPEG header.
-3. **Explorer file ops** — create/rename/delete (not done).
-4. **Exec + git tools** behind the existing gate pattern (`shell.exec`, `git.add/commit`).
+3. ~~**Explorer file ops**~~ — done: new file, new folder, rename, delete (with confirm) from the explorer header; path-contained to the project root.
+4. **Exec + git tools** behind the existing gate pattern (`shell.exec`, `git.add/commit`) — not done.
 5. Editor clipboard (Ctrl+C/V/X) — needs iced clipboard or `window_clipboard`.
 6. Terminal/docs tabs, tray, packaging.
 

@@ -75,6 +75,7 @@ pub struct AppModel {
     pending_write: Option<tools::WritePlan>,
     editor_dialog: Option<EditorDialog>,
     editor_state: EditorState,
+    explorer_dialog: Option<ExplorerDialog>,
     runtime: Vec<(usize, RunningModel)>,
     kill_at: HashMap<String, Instant>,
     pending_kill: Option<(usize, Vec<String>)>,
@@ -126,6 +127,13 @@ struct PendingTools {
     calls: Vec<ToolCall>,
     results: Vec<(String, String)>,
     index: usize,
+}
+
+enum ExplorerDialog {
+    NewFile { name: String },
+    NewFolder { name: String },
+    Rename { from: PathBuf, name: String },
+    Delete { path: PathBuf },
 }
 
 enum EditorDialog {
@@ -212,6 +220,13 @@ pub enum Message {
     FocusComposer,
     FetchRuntime,
     ImageZoom(f32),
+    OpenNewFile,
+    OpenNewFolder,
+    OpenRename,
+    OpenDelete,
+    ExplorerNameChanged(String),
+    ExplorerConfirm,
+    ExplorerCancel,
     ImageFit,
     NewAssistant,
     EditAssistant(String),
@@ -439,6 +454,7 @@ impl cosmic::Application for AppModel {
             pending_write: None,
             editor_dialog: None,
             editor_state: EditorState::default(),
+            explorer_dialog: None,
             runtime: Vec::new(),
             kill_at: HashMap::new(),
             pending_kill: None,
@@ -558,6 +574,79 @@ impl cosmic::Application for AppModel {
     }
 
     fn dialog(&self) -> Option<Element<'_, Self::Message>> {
+        if let Some(dialog) = &self.explorer_dialog {
+            return Some(match dialog {
+                ExplorerDialog::NewFile { name } => widget::dialog()
+                    .title("New file")
+                    .body("Name, relative to the selected folder")
+                    .control(
+                        widget::text_input("filename", name)
+                            .on_input(Message::ExplorerNameChanged)
+                            .on_submit(|_| Message::ExplorerConfirm)
+                            .size(self.fs(14.0))
+                            .width(Length::Fixed(260.0)),
+                    )
+                    .primary_action(
+                        widget::button::suggested("Create")
+                            .on_press(Message::ExplorerConfirm),
+                    )
+                    .tertiary_action(
+                        widget::button::standard("Cancel").on_press(Message::ExplorerCancel),
+                    )
+                    .into(),
+                ExplorerDialog::NewFolder { name } => widget::dialog()
+                    .title("New folder")
+                    .body("Name, relative to the selected folder")
+                    .control(
+                        widget::text_input("folder name", name)
+                            .on_input(Message::ExplorerNameChanged)
+                            .on_submit(|_| Message::ExplorerConfirm)
+                            .size(self.fs(14.0))
+                            .width(Length::Fixed(260.0)),
+                    )
+                    .primary_action(
+                        widget::button::suggested("Create")
+                            .on_press(Message::ExplorerConfirm),
+                    )
+                    .tertiary_action(
+                        widget::button::standard("Cancel").on_press(Message::ExplorerCancel),
+                    )
+                    .into(),
+                ExplorerDialog::Rename { name, .. } => widget::dialog()
+                    .title("Rename")
+                    .body("New name")
+                    .control(
+                        widget::text_input("name", name)
+                            .on_input(Message::ExplorerNameChanged)
+                            .on_submit(|_| Message::ExplorerConfirm)
+                            .size(self.fs(14.0))
+                            .width(Length::Fixed(260.0)),
+                    )
+                    .primary_action(
+                        widget::button::suggested("Rename")
+                            .on_press(Message::ExplorerConfirm),
+                    )
+                    .tertiary_action(
+                        widget::button::standard("Cancel").on_press(Message::ExplorerCancel),
+                    )
+                    .into(),
+                ExplorerDialog::Delete { path } => widget::dialog()
+                    .title("Delete permanently?")
+                    .body(format!(
+                        "{} will be removed from disk. This cannot be undone.",
+                        path.display()
+                    ))
+                    .primary_action(
+                        widget::button::destructive("Delete")
+                            .on_press(Message::ExplorerConfirm),
+                    )
+                    .tertiary_action(
+                        widget::button::standard("Cancel").on_press(Message::ExplorerCancel),
+                    )
+                    .into(),
+            });
+        }
+
         if let Some((lane, names)) = &self.pending_kill {
             let container = match lane {
                 0 => "docker-gpu",
@@ -1334,6 +1423,132 @@ impl cosmic::Application for AppModel {
             Message::AssistantCancel => {
                 self.editing_assistant = None;
                 Task::none()
+            }
+
+            Message::OpenNewFile => {
+                self.explorer_dialog = Some(ExplorerDialog::NewFile {
+                    name: String::new(),
+                });
+                Task::none()
+            }
+
+            Message::OpenNewFolder => {
+                self.explorer_dialog = Some(ExplorerDialog::NewFolder {
+                    name: String::new(),
+                });
+                Task::none()
+            }
+
+            Message::OpenRename => {
+                let Some(path) = self.tree.as_ref().and_then(|tree| tree.selected.clone()) else {
+                    return self.toast("Select a file or folder first");
+                };
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.explorer_dialog = Some(ExplorerDialog::Rename { from: path, name });
+                Task::none()
+            }
+
+            Message::OpenDelete => {
+                let Some(path) = self.tree.as_ref().and_then(|tree| tree.selected.clone()) else {
+                    return self.toast("Select a file or folder first");
+                };
+                self.explorer_dialog = Some(ExplorerDialog::Delete { path });
+                Task::none()
+            }
+
+            Message::ExplorerNameChanged(value) => {
+                match &mut self.explorer_dialog {
+                    Some(ExplorerDialog::NewFile { name })
+                    | Some(ExplorerDialog::NewFolder { name })
+                    | Some(ExplorerDialog::Rename { name, .. }) => *name = value,
+                    _ => {}
+                }
+                Task::none()
+            }
+
+            Message::ExplorerCancel => {
+                self.explorer_dialog = None;
+                Task::none()
+            }
+
+            Message::ExplorerConfirm => {
+                let Some(dialog) = self.explorer_dialog.take() else {
+                    return Task::none();
+                };
+                let Some(root) = self.project.clone() else {
+                    return Task::none();
+                };
+                let selected = self.tree.as_ref().and_then(|tree| tree.selected.clone());
+
+                let base = selected
+                    .as_ref()
+                    .map(|path| {
+                        if path.is_dir() {
+                            path.clone()
+                        } else {
+                            path.parent().map(Path::to_path_buf).unwrap_or(root.clone())
+                        }
+                    })
+                    .unwrap_or(root.clone());
+
+                let outcome: Result<(), String> = match dialog {
+                    ExplorerDialog::NewFile { name } => {
+                        let name = name.trim();
+                        if name.is_empty() {
+                            return self.toast("Enter a name");
+                        }
+                        let target = base.join(name);
+                        if !target.starts_with(&root) || target.exists() {
+                            return self.toast("Invalid or existing path");
+                        }
+                        std::fs::write(&target, "").map_err(|why| why.to_string())
+                    }
+                    ExplorerDialog::NewFolder { name } => {
+                        let name = name.trim();
+                        if name.is_empty() {
+                            return self.toast("Enter a name");
+                        }
+                        let target = base.join(name);
+                        if !target.starts_with(&root) || target.exists() {
+                            return self.toast("Invalid or existing path");
+                        }
+                        std::fs::create_dir(&target).map_err(|why| why.to_string())
+                    }
+                    ExplorerDialog::Rename { from, name } => {
+                        let name = name.trim();
+                        if name.is_empty() {
+                            return self.toast("Enter a name");
+                        }
+                        let Some(parent) = from.parent() else {
+                            return self.toast("Cannot rename this path");
+                        };
+                        let target = parent.join(name);
+                        if !target.starts_with(&root) || target.exists() {
+                            return self.toast("Invalid or existing path");
+                        }
+                        std::fs::rename(&from, &target).map_err(|why| why.to_string())
+                    }
+                    ExplorerDialog::Delete { path } => {
+                        if path.is_dir() {
+                            std::fs::remove_dir_all(&path).map_err(|why| why.to_string())
+                        } else {
+                            std::fs::remove_file(&path).map_err(|why| why.to_string())
+                        }
+                    }
+                };
+
+                match outcome {
+                    Ok(()) => {
+                        if let Some(tree) = &mut self.tree {
+                            tree.reload_preserving();
+                        }
+                        self.toast("Done")
+                    }
+                    Err(why) => self.toast(format!("Failed: {why}")),
+                }
             }
 
             Message::ImageZoom(delta) => {
@@ -3056,6 +3271,26 @@ impl AppModel {
                 .align_y(Alignment::Center)
                 .push(widget::text::heading("Explorer").size(self.fs(16.0)))
                 .push(widget::space::horizontal())
+                .push(
+                    widget::button::icon(icon::from_name("document-new-symbolic"))
+                        .on_press(Message::OpenNewFile)
+                        .tooltip("New file"),
+                )
+                .push(
+                    widget::button::icon(icon::from_name("folder-new-symbolic"))
+                        .on_press(Message::OpenNewFolder)
+                        .tooltip("New folder"),
+                )
+                .push(
+                    widget::button::icon(icon::from_name("document-edit-symbolic"))
+                        .on_press(Message::OpenRename)
+                        .tooltip("Rename"),
+                )
+                .push(
+                    widget::button::icon(icon::from_name("edit-delete-symbolic"))
+                        .on_press(Message::OpenDelete)
+                        .tooltip("Delete"),
+                )
                 .push(
                     widget::button::icon(icon::from_name("view-refresh-symbolic"))
                         .on_press(Message::ReloadProject)
