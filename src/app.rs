@@ -2170,6 +2170,14 @@ impl AppModel {
                     .tooltip("Refresh models"),
             )
             .push(
+                widget::button::icon(icon::from_name("view-list-symbolic"))
+                    .on_press(Message::IndexProject)
+                    .tooltip(match &self.rag {
+                        Some(index) => format!("Re-index ({} chunks)", index.chunks.len()),
+                        None => "Index project".to_string(),
+                    }),
+            )
+            .push(
                 widget::button::icon(icon::from_name("system-run-symbolic"))
                     .on_press(Message::ToggleTools)
                     .tooltip("Read tools")
