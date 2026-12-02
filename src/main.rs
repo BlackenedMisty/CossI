@@ -10,6 +10,7 @@ mod ollama;
 mod rag;
 mod tab;
 mod tools;
+mod voice;
 mod tree;
 mod watcher;
 
@@ -34,6 +35,14 @@ pub enum Command {
     Quit,
     /// List models on every configured lane.
     Lanes,
+    /// Speak text with Kokoro (writes and plays a WAV).
+    Say {
+        /// Text to speak.
+        text: String,
+        /// Voice name, e.g. af_heart.
+        #[arg(long)]
+        voice: Option<String>,
+    },
     /// Build the retrieval index for a project.
     Index {
         /// Project directory (defaults to the current directory).
@@ -59,6 +68,7 @@ impl std::fmt::Display for Command {
             Self::Quit => write!(f, "quit"),
             Self::Lanes => write!(f, "lanes"),
             Self::Index { .. } => write!(f, "index"),
+            Self::Say { .. } => write!(f, "say"),
             Self::Ask { .. } => write!(f, "ask"),
         }
     }
@@ -112,6 +122,26 @@ fn main() -> cosmic::iced::Result {
                         }
                     }
                 });
+                return Ok(());
+            }
+            Command::Say { text, voice: voice_name } => {
+                let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+                let voice_name = voice_name
+                    .clone()
+                    .unwrap_or_else(|| config.voice_name.clone());
+                let path = std::env::temp_dir().join("cossi-say.wav");
+                match runtime.block_on(voice::synth_to_file(
+                    text.clone(),
+                    voice_name.clone(),
+                    config.voice_speed,
+                    path.clone(),
+                )) {
+                    Ok(()) => {
+                        println!("voice {voice_name} · {}", path.display());
+                        let _ = std::process::Command::new("paplay").arg(&path).spawn();
+                    }
+                    Err(why) => eprintln!("error: {why}"),
+                }
                 return Ok(());
             }
             Command::Index { path } => {

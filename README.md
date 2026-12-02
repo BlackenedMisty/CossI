@@ -29,6 +29,7 @@ cossi index /path/to/project   # build the retrieval index
 - Grounded chat: per-project history in SQLite, project tree + attached files in the prompt, `@` file autocomplete, attach editor selection, new conversation — done
 - Read tools with native tool calling (`file.read`, `dir.list`, `search.text`), path containment, 5-round cap, tool cards in chat, toggle in the chat header — done
 - Retrieval: per-project vector index on a configurable embedding lane (GPU default), hybrid cosine + keyword search, `rag.search` tool, `cossi index <path>` — done
+- Voice: Kokoro TTS through the local worker (no browser fallback), auto-speak, voice/speed settings, `cossi say`; Super STT dictation wired and waiting on a Whisper backend — done/blocked
 - M4 voice (Super STT + TTS) — next
 - M5 retrieval · M6 diff gates · M7 exec/git · M8 subagents, notes, tray
 

@@ -186,6 +186,9 @@ pub struct Config {
     pub embedding_model: String,
     /// 0 = GPU lane, 1 = CPU lane, 2 = NAS lane.
     pub embedding_lane: usize,
+    pub auto_speak: bool,
+    pub voice_name: String,
+    pub voice_speed: f32,
 }
 
 impl Default for Config {
@@ -235,6 +238,9 @@ impl Default for Config {
             chat_model: String::new(),
             embedding_model: "nas:5001/models/qwen3-embedding:0.6b".into(),
             embedding_lane: 0,
+            auto_speak: false,
+            voice_name: "af_heart".into(),
+            voice_speed: 1.0,
         }
     }
 }

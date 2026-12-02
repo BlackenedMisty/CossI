@@ -207,7 +207,11 @@ pub async fn build(
         let inputs: Vec<&str> = batch.iter().map(|chunk| chunk.text.as_str()).collect();
         let response = client
             .post(format!("{}/api/embed", endpoint.trim_end_matches('/')))
-            .json(&serde_json::json!({ "model": model, "input": inputs }))
+            .json(&serde_json::json!({
+                "model": model,
+                "input": inputs,
+                "options": { "num_ctx": 512 }
+            }))
             .timeout(std::time::Duration::from_secs(180))
             .send()
             .await
@@ -291,7 +295,11 @@ pub fn embed_blocking(endpoint: &str, model: &str, text: &str) -> Result<Vec<f32
         .map_err(|why| why.to_string())?;
     let value: serde_json::Value = client
         .post(format!("{}/api/embed", endpoint.trim_end_matches('/')))
-        .json(&serde_json::json!({ "model": model, "input": [text] }))
+        .json(&serde_json::json!({
+            "model": model,
+            "input": [text],
+            "options": { "num_ctx": 512 }
+        }))
         .send()
         .map_err(|why| why.to_string())?
         .json()

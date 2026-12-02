@@ -10,6 +10,7 @@ use crate::rag;
 use crate::ollama::{self, ChatMessage, ChatRequest, RemoteModel, ToolCall};
 use crate::tab::{self, Tab};
 use crate::tools;
+use crate::voice;
 use crate::tree::Tree;
 use crate::watcher::{self, FsWatcher};
 use cosmic::app::context_drawer;
@@ -19,7 +20,7 @@ use cosmic::prelude::*;
 use cosmic::widget::{self, Toast, about::About, icon, text_editor, toaster};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 const APP_ICON: &[u8] =
@@ -69,6 +70,9 @@ pub struct AppModel {
     tools_enabled: bool,
     rag: Option<rag::RagIndex>,
     index_job: Option<u64>,
+    speaking: Option<std::process::Child>,
+    tts_busy: bool,
+    recording: bool,
     selftest: bool,
 }
 
@@ -89,6 +93,7 @@ pub struct DisplayMessage {
 enum Select {
     Theme,
     EmbeddingLane,
+    Voice,
     Syntax,
     CloseAction,
     Policy,
@@ -165,6 +170,13 @@ pub enum Message {
     ChatToolCalls(Vec<ToolCall>),
     ToggleTools,
     SetEmbeddingLane(usize),
+    ToggleAutoSpeak(bool),
+    SetVoiceSpeed(f32),
+    SpeakLast,
+    StopSpeaking,
+    TtsReady(Result<PathBuf, String>),
+    TestVoice,
+    Transcribed(Result<String, String>),
     IndexProject,
     RagBuilt(Result<rag::RagIndex, String>),
     ChatDone,
@@ -345,6 +357,9 @@ impl cosmic::Application for AppModel {
             tools_enabled: true,
             rag: None,
             index_job: None,
+            speaking: None,
+            tts_busy: false,
+            recording: false,
             selftest: std::env::var("COSSI_SELFTEST").is_ok(),
         };
 
@@ -848,6 +863,11 @@ impl cosmic::Application for AppModel {
             }
 
             Message::PollWatcher => {
+                if let Some(child) = &mut self.speaking
+                    && matches!(child.try_wait(), Ok(Some(_)))
+                {
+                    self.speaking = None;
+                }
                 let changed = self
                     .watcher
                     .as_ref()
@@ -891,6 +911,69 @@ impl cosmic::Application for AppModel {
                         last.items = cosmic::widget::markdown::parse(&last.content).collect();
                     }
                 }
+                Task::none()
+            }
+
+            Message::ToggleAutoSpeak(value) => {
+                self.persist(|config| config.auto_speak = value);
+                Task::none()
+            }
+
+            Message::SetVoiceSpeed(speed) => {
+                let speed = speed.clamp(0.6, 1.6);
+                self.persist(|config| config.voice_speed = speed);
+                Task::none()
+            }
+
+            Message::SpeakLast | Message::TestVoice => {
+                if self.tts_busy {
+                    return self.toast("Still synthesizing the previous line");
+                }
+                let text = if matches!(message, Message::TestVoice) {
+                    "CossI voice check. Kokoro is running locally.".to_string()
+                } else {
+                    let Some(last) = self
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|message| message.role == Role::Assistant)
+                    else {
+                        return self.toast("No reply to speak yet");
+                    };
+                    voice::speakable(&last.content)
+                };
+                if text.trim().is_empty() {
+                    return self.toast("Nothing speakable in that reply");
+                }
+                let voice_name = self.config.voice_name.clone();
+                let speed = self.config.voice_speed;
+                self.tts_busy = true;
+                Task::perform(
+                    voice::synth_to_file(
+                        text,
+                        voice_name,
+                        speed,
+                        std::env::temp_dir().join("cossi-tts.wav"),
+                    ),
+                    |result| {
+                        Message::TtsReady(
+                            result.map(|()| std::env::temp_dir().join("cossi-tts.wav")),
+                        )
+                    },
+                )
+                .map(cosmic::Action::App)
+            }
+
+            Message::TtsReady(result) => {
+                self.tts_busy = false;
+                match result {
+                    Ok(path) => self.play_file(path),
+                    Err(why) => self.toast(format!("Kokoro: {why}")),
+                }
+            }
+
+            Message::StopSpeaking => {
+                self.stop_speaking();
                 Task::none()
             }
 
@@ -1037,6 +1120,34 @@ impl cosmic::Application for AppModel {
 
             Message::ChatDone => {
                 self.streaming = false;
+                if self.config.auto_speak
+                    && let Some(last) = self
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|message| message.role == Role::Assistant)
+                {
+                    let text = voice::speakable(&last.content);
+                    if !text.trim().is_empty() && !self.tts_busy {
+                        let voice_name = self.config.voice_name.clone();
+                        let speed = self.config.voice_speed;
+                        self.tts_busy = true;
+                        return Task::perform(
+                            voice::synth_to_file(
+                                text,
+                                voice_name,
+                                speed,
+                                std::env::temp_dir().join("cossi-tts.wav"),
+                            ),
+                            |result| {
+                                Message::TtsReady(result.map(|()| {
+                                    std::env::temp_dir().join("cossi-tts.wav")
+                                }))
+                            },
+                        )
+                        .map(cosmic::Action::App);
+                    }
+                }
                 if let (Some(key), Some(db)) = (self.project_key(), &self.db)
                     && let Some(last) = self.messages.last()
                     && !last.content.trim().is_empty()
@@ -1166,6 +1277,16 @@ impl cosmic::Application for AppModel {
                     }
                     Some(Select::Policy) => {
                         return self.update(Message::SetNotifyPolicy(index));
+                    }
+                    Some(Select::Voice) => {
+                        let value = index;
+                        self.persist(move |config| {
+                            let names = voice::voices();
+                            if let Some(name) = names.get(value) {
+                                config.voice_name = name.clone();
+                            }
+                        });
+                        return Task::none();
                     }
                     Some(Select::EmbeddingLane) => {
                         return self.update(Message::SetEmbeddingLane(index));
@@ -1349,7 +1470,35 @@ impl cosmic::Application for AppModel {
             }
 
             Message::MicPressed => {
-                self.toast("Voice arrives in M4 — Super STT daemon is running")
+                if self.recording {
+                    let _ = std::process::Command::new("stt").arg("stop").output();
+                    return self.toast("Stopping recording…");
+                }
+
+                if super_stt_available().is_none() {
+                    return self.toast("Super STT is not installed");
+                }
+
+                self.recording = true;
+                let task = self.toast("Listening… press the mic again or pause to finish");
+                let run = Task::perform(super_stt_record(), Message::Transcribed)
+                    .map(cosmic::Action::App);
+                Task::batch([task, run])
+            }
+
+            Message::Transcribed(result) => {
+                self.recording = false;
+                match result {
+                    Ok(text) if !text.trim().is_empty() => {
+                        if !self.composer.is_empty() && !self.composer.ends_with(' ') {
+                            self.composer.push(' ');
+                        }
+                        self.composer.push_str(text.trim());
+                        self.toast("Transcription added to the composer")
+                    }
+                    Ok(_) => self.toast("Heard nothing"),
+                    Err(why) => self.toast(format!("STT: {why}")),
+                }
             }
 
             Message::BeginResize(side) => {
@@ -1429,6 +1578,33 @@ impl AppModel {
             && let Err(why) = self.config.write_entry(handle)
         {
             eprintln!("failed to save config: {why}");
+        }
+    }
+
+    fn play_file(&mut self, path: PathBuf) -> Task<cosmic::Action<Message>> {
+        self.stop_speaking();
+        match std::process::Command::new("paplay").arg(&path).spawn() {
+            Ok(child) => {
+                self.speaking = Some(child);
+                Task::none()
+            }
+            Err(why) => self.toast(format!("Playback failed: {why}")),
+        }
+    }
+
+    fn stop_speaking(&mut self) {
+        if let Some(mut child) = self.speaking.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn voice_names(&self) -> Vec<String> {
+        let names = voice::voices();
+        if names.is_empty() {
+            vec!["af_heart".to_string()]
+        } else {
+            names
         }
     }
 
@@ -2218,6 +2394,20 @@ impl AppModel {
                     }),
             )
             .push(
+                widget::button::icon(icon::from_name("audio-speakers-symbolic"))
+                    .on_press(Message::SpeakLast)
+                    .tooltip("Speak last reply (Kokoro)"),
+            )
+            .push(if self.speaking.is_some() {
+                widget::button::icon(icon::from_name("media-playback-stop-symbolic"))
+                    .on_press(Message::StopSpeaking)
+                    .tooltip("Stop speaking")
+            } else {
+                widget::button::icon(icon::from_name("media-playback-stop-symbolic"))
+                    .on_press(Message::StopSpeaking)
+                    .tooltip("Nothing playing")
+            })
+            .push(
                 widget::button::icon(icon::from_name("system-run-symbolic"))
                     .on_press(Message::ToggleTools)
                     .tooltip("Read tools")
@@ -2373,9 +2563,17 @@ impl AppModel {
                 .align_y(Alignment::Center)
                 .spacing(6)
                 .push(
-                    widget::button::icon(icon::from_name("audio-input-microphone-symbolic"))
-                        .on_press(Message::MicPressed)
-                        .tooltip("Voice (M4)"),
+                    widget::button::icon(icon::from_name(if self.recording {
+                        "media-record-symbolic"
+                    } else {
+                        "audio-input-microphone-symbolic"
+                    }))
+                    .on_press(Message::MicPressed)
+                    .tooltip(if self.recording {
+                        "Stop recording (Super STT)"
+                    } else {
+                        "Dictate (Super STT)"
+                    }),
                 )
                 .push(
                     widget::button::icon(icon::from_name("mail-attachment-symbolic"))
@@ -2642,6 +2840,51 @@ impl AppModel {
             ],
         );
 
+        let voice_names = self.voice_names();
+        let voice_index = voice_names
+            .iter()
+            .position(|name| name == &self.config.voice_name)
+            .unwrap_or(0);
+
+        let voice_section = self.settings_section(
+            "Voice",
+            vec![
+                self.settings_row(
+                    "Speak replies",
+                    Some("Kokoro, fully local — no browser voice"),
+                    widget::toggler(self.config.auto_speak)
+                        .on_toggle(Message::ToggleAutoSpeak)
+                        .into(),
+                ),
+                self.settings_row(
+                    "Voice",
+                    Some("Voice packs in ~/.local/share/cossi/kokoro/voices"),
+                    self.select(Select::Voice, voice_names, voice_index),
+                ),
+                self.settings_row(
+                    "Speed",
+                    None,
+                    widget::slider(
+                        0.6..=1.6,
+                        self.config.voice_speed,
+                        Message::SetVoiceSpeed,
+                    )
+                    .into(),
+                ),
+                self.settings_row(
+                    "Test",
+                    Some(if self.tts_busy {
+                        "Synthesizing…"
+                    } else {
+                        "Say a sample line"
+                    }),
+                    widget::button::standard("Test voice")
+                        .on_press(Message::TestVoice)
+                        .into(),
+                ),
+            ],
+        );
+
         let retrieval_section = self.settings_section(
             "Retrieval",
             vec![
@@ -2681,12 +2924,13 @@ impl AppModel {
             )],
         );
 
-        widget::column::with_capacity(5)
+        widget::column::with_capacity(6)
             .spacing(18)
             .padding(4)
             .push(appearance)
             .push(window_section)
             .push(notify_section)
+            .push(voice_section)
             .push(retrieval_section)
             .push(about_section)
             .into()
@@ -2912,6 +3156,32 @@ fn collect_files(root: &Path) -> Vec<PathBuf> {
 
     files.sort();
     files
+}
+
+fn super_stt_available() -> Option<PathBuf> {
+    let path = PathBuf::from("/usr/local/bin/stt");
+    path.is_file().then_some(path)
+}
+
+async fn super_stt_record() -> Result<String, String> {
+    let output = tokio::process::Command::new("stt")
+        .args(["record", "--wait"])
+        .output()
+        .await
+        .map_err(|why| why.to_string())?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    if !output.status.success() {
+        return Err(if stderr.is_empty() {
+            format!("exited with {}", output.status)
+        } else {
+            stderr
+        });
+    }
+
+    Ok(stdout)
 }
 
 fn short_endpoint(endpoint: &str) -> String {
