@@ -1,0 +1,71 @@
+# CossI — resume notes
+
+Last commit when this was written: `51f3177`.
+Session ended at the user's request (power). Nothing is half-edited: `cargo build` is clean and the app runs.
+
+## Run
+
+```bash
+cd /opt/dev/CossI
+cargo run -- /path/to/project      # or ./target/debug/cossi /path
+```
+
+Useful commands:
+
+```bash
+cossi lanes                       # models per lane
+cossi ask "..." --lane 0          # headless chat
+cossi index /path                 # build retrieval index
+cossi say "text"                  # Kokoro TTS, plays locally
+cossi listen 4                    # record + transcribe
+cossi transcribe file.wav         # transcribe an existing WAV
+cossi toggle                      # restore a hidden window
+```
+
+## Done and verified
+
+- Shell: COSMIC window, menubar, collapsible/resizable panes, app text scale, settings, notifications, close-to-background
+- Explorer: `.gitignore`-aware tree, live watcher, git badges
+- **Editor (custom, `src/editor.rs`)**: real line-number gutter, virtualised rows, token colours, current-line highlight, cursor/selection, typing/Enter/Tab/Backspace/Delete, arrows/Home/End/PgUp/PgDn, Shift-select, Ctrl+Z/Y, wheel scroll, click-to-position
+- Tabs: code + image tabs, dirty state, close protection, restore on launch; `Ctrl+W/Tab/1-9`
+- Go-to-line (`Ctrl+G`), find & replace (`Ctrl+F`), live Ln/Col
+- Chat: per-project history in SQLite, `@` file autocomplete, attach selection, streaming, markdown, lane/model pickers
+- Tools: `file.read`, `dir.list`, `search.text`, `rag.search`, `file.write`, `file.patch` + native tool calls, 5-round cap
+- Write gates: unified diff modal, Apply/Deny, atomic write, `audit.jsonl`
+- RAG: per-project index, hybrid cosine + keyword, `rag.search`; embeddings on GPU with `num_ctx: 512` (0.03 GB, coexists with chat)
+- Voice TTS: Kokoro via local worker (CPU), speaker/stop, auto-speak, voice + speed, `cossi say`
+- Voice STT: cpal capture → Whisper backend socket, silence gate, in-app mic toggle
+- Runtime page: resident models per lane from `/api/ps`, Unload, Kill-in-5m countdown with lane-restart confirmation
+
+## Not built yet (next work)
+
+1. **Assistants wrapper** — named assistant (name, model/lane, num_ctx, temperature/top_p, system prompt, skills, tools policy, voice on/off + Kokoro voice). SQLite table + Settings page + chat header picker. Plan already agreed.
+2. **Image panel** — zoom/pan/fit, dimensions + zoom %, reusable widget (current image tab is fit-only).
+3. **Explorer file ops** — create/rename/delete.
+4. **Exec + git tools** behind the existing gate pattern (`shell.exec`, `git.add/commit`).
+5. Editor clipboard (Ctrl+C/V/X) — needs iced clipboard or `window_clipboard`.
+6. Terminal/docs tabs, tray, packaging.
+
+## System setup this build depends on
+
+- **Ollama lanes**: GPU `127.0.0.1:11436`, CPU `11437`, NAS `10.0.0.10:11434` (in `config.json` via cosmic-config).
+- **Embeddings**: GPU lane, `qwen3-embedding:0.6b`, requests must send `options.num_ctx = 512` or the model reserves ~4.3 GB and evicts chat.
+- **Kokoro TTS**: driven through `/opt/dev/Nickys_AI/DevUI/backend/.venv/bin/python` (has `kokoro_onnx`), model + voices at `/mnt/fast-ssd-models/cache/kokoro/`. This CPU has **no AVX2**, so the Rust ONNX path crashes; override the interpreter with `COSSI_KOKORO_PYTHON` if that venv moves.
+- **STT**: Super STT daemon hosts the Whisper backend; socket `/run/user/1000/stt/backends/*.sock`. Backend installed at `~/.local/share/super-stt/backends/whisper/` with `whisper-base` weights; `~/.config/super-stt/daemon.toml` selects `whisper-base` on CPU. CossI bypasses the daemon's recording path because its keyboard simulator is Wayland-only.
+- **Microphone**: ALSA `Capture` was lowered from 100% to 35% — at 100% it clips at full scale and every recording looks like noise.
+- **Databases**: `~/.local/share/cossi/cossi.db` (chat), `tabs.json`, `audit.jsonl`, `index/<hash>/`. `sqlite3` CLI is not installed; use `python3 -c "import sqlite3..."`.
+
+## Gotchas
+
+- Super STT's own `stt record` fails on this X11 session (`Keyboard simulator failed`) — expected; CossI does not use it.
+- `~/.config/super-stt/daemon.toml` is rewritten by the daemon on start; keep `[transcription] enabled=true, preferred_model/source` in it.
+- The Runtime page's Unload/5-min path is implemented and the API unload was verified directly; the GUI button click wasn't re-confirmed before shutdown.
+- Editor has no clipboard shortcuts yet.
+
+## Where to start next session
+
+```bash
+cd /opt/dev/CossI && git status && cargo build
+```
+
+Then implement **Assistants** first (it is the last explicitly requested feature), followed by the image panel.
