@@ -8,7 +8,7 @@ use crate::config::{self, CloseAction, Config, NotifyPolicy, SYNTAX_THEMES, Them
 use crate::jobs::{JobKind, Jobs};
 use crate::notify;
 use crate::rag;
-use crate::ollama::{self, ChatMessage, ChatRequest, RemoteModel, ToolCall};
+use crate::ollama::{self, ChatMessage, ChatRequest, RemoteModel, RunningModel, ToolCall};
 use crate::tab::{self, Tab};
 use crate::stt;
 use crate::tools;
@@ -22,7 +22,7 @@ use cosmic::prelude::*;
 use cosmic::widget::{self, Toast, about::About, icon, text_editor, toaster};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const APP_ICON: &[u8] =
@@ -75,6 +75,10 @@ pub struct AppModel {
     pending_write: Option<tools::WritePlan>,
     editor_dialog: Option<EditorDialog>,
     editor_state: EditorState,
+    runtime: Vec<(usize, RunningModel)>,
+    kill_at: HashMap<String, Instant>,
+    pending_kill: Option<(usize, Vec<String>)>,
+    runtime_tick: u8,
     cursor: (usize, usize),
     rag: Option<rag::RagIndex>,
     index_job: Option<u64>,
@@ -200,6 +204,12 @@ pub enum Message {
     EditorHover(usize, f32),
     FocusEditor,
     FocusComposer,
+    FetchRuntime,
+    RuntimeLoaded(Vec<(usize, RunningModel)>),
+    UnloadModel(usize, String),
+    MarkKill(usize, String),
+    ConfirmKill,
+    CancelKill,
     OpenFind,
     DialogGoToChanged(String),
     DialogFindChanged(String),
@@ -404,6 +414,10 @@ impl cosmic::Application for AppModel {
             pending_write: None,
             editor_dialog: None,
             editor_state: EditorState::default(),
+            runtime: Vec::new(),
+            kill_at: HashMap::new(),
+            pending_kill: None,
+            runtime_tick: 0,
             cursor: (1, 1),
             rag: None,
             index_job: None,
@@ -490,6 +504,32 @@ impl cosmic::Application for AppModel {
     }
 
     fn dialog(&self) -> Option<Element<'_, Self::Message>> {
+        if let Some((lane, names)) = &self.pending_kill {
+            let container = match lane {
+                0 => "docker-gpu",
+                1 => "docker-cpu",
+                _ => "the NAS lane",
+            };
+            return Some(
+                widget::dialog()
+                    .title(format!("Kill models on {container}?"))
+                    .body(format!(
+                        "{} still loaded after 5 minutes: {}. Restarting the lane drops every model on it.",
+                        names.len(),
+                        names.join(", ")
+                    ))
+                    .primary_action(
+                        widget::button::destructive("Restart lane")
+                            .on_press(Message::ConfirmKill),
+                    )
+                    .tertiary_action(
+                        widget::button::standard("Keep running")
+                            .on_press(Message::CancelKill),
+                    )
+                    .into(),
+            );
+        }
+
         if let Some(dialog) = &self.editor_dialog {
             return Some(match dialog {
                 EditorDialog::GoToLine { input } => widget::dialog()
@@ -763,7 +803,7 @@ impl cosmic::Application for AppModel {
             Message::OpenSettings => {
                 self.context_page = ContextPage::Settings;
                 self.set_show_context(true);
-                Task::none()
+                self.update(Message::FetchRuntime)
             }
 
             Message::OpenAbout => {
@@ -1019,6 +1059,30 @@ impl cosmic::Application for AppModel {
 
                 self.reload_clean_docs();
 
+                self.runtime_tick = self.runtime_tick.wrapping_add(1);
+                if self.core.window.show_context && self.runtime_tick % 6 == 0 {
+                    let gpu = self.config.gpu_endpoint.clone();
+                    let cpu = self.config.cpu_endpoint.clone();
+                    let nas = self.config.nas_endpoint.clone();
+                    return Task::perform(
+                        async move {
+                            let mut all = Vec::new();
+                            for (endpoint, lane) in
+                                [(gpu, 0usize), (cpu, 1), (nas, 2)]
+                            {
+                                if let Ok(models) = ollama::ps(endpoint).await {
+                                    for model in models {
+                                        all.push((lane, model));
+                                    }
+                                }
+                            }
+                            all
+                        },
+                        Message::RuntimeLoaded,
+                    )
+                    .map(cosmic::Action::App);
+                }
+
                 if let Some(root) = &self.project {
                     return Task::perform(
                         watcher::git_status(root.clone()),
@@ -1031,6 +1095,134 @@ impl cosmic::Application for AppModel {
 
             Message::GitStatus(status) => {
                 self.git = status;
+                Task::none()
+            }
+
+            Message::FetchRuntime => {
+                let endpoints = [
+                    ("gpu", self.config.gpu_endpoint.clone(), 0usize),
+                    ("cpu", self.config.cpu_endpoint.clone(), 1),
+                    ("nas", self.config.nas_endpoint.clone(), 2),
+                ];
+                Task::perform(
+                    async move {
+                        let mut all = Vec::new();
+                        for (_label, endpoint, lane) in endpoints {
+                            if let Ok(models) = ollama::ps(endpoint).await {
+                                for model in models {
+                                    all.push((lane, model));
+                                }
+                            }
+                        }
+                        all
+                    },
+                    Message::RuntimeLoaded,
+                )
+                .map(cosmic::Action::App)
+            }
+
+            Message::RuntimeLoaded(models) => {
+                self.runtime = models;
+                let now = Instant::now();
+                if let Some((lane, names)) = self.pending_kill.clone() {
+                    let still: Vec<String> = self
+                        .runtime
+                        .iter()
+                        .filter(|(model_lane, model)| {
+                            *model_lane == lane && names.contains(&model.name)
+                        })
+                        .map(|(_, model)| model.name.clone())
+                        .collect();
+                    if still.is_empty() {
+                        self.pending_kill = None;
+                    }
+                }
+                self.kill_at.retain(|name, deadline| {
+                    if *deadline <= now {
+                        return self
+                            .runtime
+                            .iter()
+                            .any(|(_, model)| &model.name == name);
+                    }
+                    true
+                });
+                if self.pending_kill.is_none() && !self.kill_at.is_empty() {
+                    for (name, deadline) in &self.kill_at {
+                        if *deadline <= now
+                            && let Some((lane, _)) = self
+                                .runtime
+                                .iter()
+                                .find(|(_, model)| &model.name == name)
+                        {
+                            let names = self
+                                .kill_at
+                                .keys()
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            self.pending_kill = Some((*lane, names));
+                            break;
+                        }
+                    }
+                }
+                Task::none()
+            }
+
+            Message::UnloadModel(lane, model) => {
+                let endpoint = match lane {
+                    1 => self.config.cpu_endpoint.clone(),
+                    2 => self.config.nas_endpoint.clone(),
+                    _ => self.config.gpu_endpoint.clone(),
+                };
+                let toast = self.toast(format!("Unloading {model}…"));
+                let task = Task::perform(
+                    async move {
+                        let _ = ollama::unload(endpoint, model).await;
+                    },
+                    |()| Message::FetchRuntime,
+                )
+                .map(cosmic::Action::App);
+                Task::batch([toast, task])
+            }
+
+            Message::MarkKill(lane, model) => {
+                self.kill_at
+                    .insert(model.clone(), Instant::now() + Duration::from_secs(300));
+                let _ = lane;
+                self.toast(format!("{model} will be killed in 5 minutes if still loaded"))
+            }
+
+            Message::CancelKill => {
+                self.pending_kill = None;
+                self.kill_at.clear();
+                Task::none()
+            }
+
+            Message::ConfirmKill => {
+                if let Some((lane, names)) = self.pending_kill.take() {
+                    let container = match lane {
+                        0 => "docker-gpu",
+                        1 => "docker-cpu",
+                        _ => "",
+                    };
+                    if container.is_empty() {
+                        return self.toast("NAS lane is not a local container");
+                    }
+                    self.kill_at.clear();
+                    let container = container.to_string();
+                    let toast = self.toast(format!("Restarting {container}…"));
+                    let task = Task::perform(
+                        async move {
+                            let _ = tokio::process::Command::new("docker")
+                                .args(["restart", &container])
+                                .output()
+                                .await;
+                        },
+                        |()| Message::FetchRuntime,
+                    )
+                    .map(cosmic::Action::App);
+                    let _ = names;
+                    return Task::batch([toast, task]);
+                }
                 Task::none()
             }
 
@@ -3155,6 +3347,30 @@ impl AppModel {
             .into()
     }
 
+    fn settings_row_owned<'a>(
+        &'a self,
+        title: String,
+        description: Option<String>,
+        control: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let mut labels = widget::column::with_capacity(2)
+            .spacing(2)
+            .width(Length::Fill)
+            .push(widget::text(title).size(self.fs(14.0)));
+
+        if let Some(description) = description {
+            labels = labels.push(widget::text::caption(description).size(self.fs(11.0)));
+        }
+
+        widget::row::with_capacity(2)
+            .align_y(Alignment::Center)
+            .spacing(8)
+            .padding([6, 0])
+            .push(labels)
+            .push(control)
+            .into()
+    }
+
     fn settings_section<'a>(
         &'a self,
         title: &'static str,
@@ -3353,6 +3569,53 @@ impl AppModel {
             ],
         );
 
+        let mut runtime_rows: Vec<Element<'_, Message>> = Vec::new();
+        if self.runtime.is_empty() {
+            runtime_rows.push(self.settings_row(
+                "Loaded models",
+                Some("Nothing resident on any lane"),
+                widget::button::standard("Refresh")
+                    .on_press(Message::FetchRuntime)
+                    .into(),
+            ));
+        }
+        for (lane, model) in &self.runtime {
+            let vram = model.size_vram as f64 / 1_073_741_824.0;
+            let remaining = chrono::DateTime::parse_from_rfc3339(&model.expires_at)
+                .map(|expiry| {
+                    let seconds = expiry.with_timezone(&chrono::Utc) - chrono::Utc::now();
+                    format!("expires in {}m", seconds.num_minutes().max(0))
+                })
+                .unwrap_or_default();
+            let deadline = self.kill_at.get(&model.name).map(|deadline| {
+                deadline.saturating_duration_since(Instant::now()).as_secs()
+            });
+            let action: Element<'_, Message> = if let Some(seconds) = deadline {
+                widget::text::caption(format!("kill in {seconds}s"))
+                    .size(self.fs(11.0))
+                    .into()
+            } else {
+                widget::button::standard("Kill in 5m")
+                    .on_press(Message::MarkKill(*lane, model.name.clone()))
+                    .into()
+            };
+
+            runtime_rows.push(self.settings_row_owned(
+                format!("{} · {}", lane_label(*lane), model.name),
+                Some(format!("{vram:.2} GB VRAM · {remaining}")),
+                widget::row::with_capacity(2)
+                    .spacing(6)
+                    .push(action)
+                    .push(
+                        widget::button::destructive("Unload")
+                            .on_press(Message::UnloadModel(*lane, model.name.clone())),
+                    )
+                    .into(),
+            ));
+        }
+
+        let runtime_section = self.settings_section("Runtime", runtime_rows);
+
         let about_section = self.settings_section(
             "About",
             vec![self.settings_row(
@@ -3364,7 +3627,7 @@ impl AppModel {
             )],
         );
 
-        widget::column::with_capacity(6)
+        widget::column::with_capacity(7)
             .spacing(18)
             .padding(4)
             .push(appearance)
@@ -3372,6 +3635,7 @@ impl AppModel {
             .push(notify_section)
             .push(voice_section)
             .push(retrieval_section)
+            .push(runtime_section)
             .push(about_section)
             .into()
     }
@@ -3640,6 +3904,14 @@ fn collect_files(root: &Path) -> Vec<PathBuf> {
 
     files.sort();
     files
+}
+
+fn lane_label(lane: usize) -> &'static str {
+    match lane {
+        1 => "CPU",
+        2 => "NAS",
+        _ => "GPU",
+    }
 }
 
 fn short_endpoint(endpoint: &str) -> String {

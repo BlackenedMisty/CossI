@@ -355,3 +355,58 @@ pub async fn ask_streaming(
     println!();
     Ok(())
 }
+
+#[derive(Clone, Debug)]
+pub struct RunningModel {
+    pub name: String,
+    pub size_vram: u64,
+    pub expires_at: String,
+}
+
+pub async fn ps(endpoint: String) -> Result<Vec<RunningModel>, String> {
+    let url = format!("{}/api/ps", endpoint.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|why| why.to_string())?;
+    let response = client.get(url).send().await.map_err(|why| why.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("lane returned HTTP {}", response.status()));
+    }
+    let value: serde_json::Value = response.json().await.map_err(|why| why.to_string())?;
+    let models = value
+        .get("models")
+        .and_then(|value| value.as_array())
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|model| {
+                    Some(RunningModel {
+                        name: model.get("name")?.as_str()?.to_string(),
+                        size_vram: model.get("size_vram").and_then(|v| v.as_u64()).unwrap_or(0),
+                        expires_at: model
+                            .get("expires_at")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(models)
+}
+
+pub async fn unload(endpoint: String, model: String) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|why| why.to_string())?;
+    client
+        .post(format!("{}/api/generate", endpoint.trim_end_matches('/')))
+        .json(&serde_json::json!({ "model": model, "keep_alive": 0 }))
+        .send()
+        .await
+        .map_err(|why| why.to_string())?;
+    Ok(())
+}
