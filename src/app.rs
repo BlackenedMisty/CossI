@@ -88,6 +88,7 @@ pub struct DisplayMessage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Select {
     Theme,
+    EmbeddingLane,
     Syntax,
     CloseAction,
     Policy,
@@ -163,6 +164,7 @@ pub enum Message {
     ChatDelta(String),
     ChatToolCalls(Vec<ToolCall>),
     ToggleTools,
+    SetEmbeddingLane(usize),
     IndexProject,
     RagBuilt(Result<rag::RagIndex, String>),
     ChatDone,
@@ -892,14 +894,20 @@ impl cosmic::Application for AppModel {
                 Task::none()
             }
 
+            Message::SetEmbeddingLane(index) => {
+                let lane = index.min(2);
+                self.persist(move |config| config.embedding_lane = lane);
+                self.toast("Embedding lane changed — re-index to apply")
+            }
+
             Message::IndexProject => {
                 let Some(root) = self.project.clone() else {
                     return self.toast("Open a project before indexing");
                 };
                 let id = self.jobs.start(JobKind::Index, "Indexing project");
                 self.index_job = Some(id);
-                let endpoint = self.config.cpu_endpoint.clone();
-                let model = self.config.embedding_model.clone();
+                let endpoint = self.embedding_endpoint();
+                let model = self.embedding_model();
                 let task = self.toast("Indexing project — this runs in the background");
                 let build = Task::perform(
                     rag::build(root, endpoint, model, false),
@@ -1158,6 +1166,9 @@ impl cosmic::Application for AppModel {
                     }
                     Some(Select::Policy) => {
                         return self.update(Message::SetNotifyPolicy(index));
+                    }
+                    Some(Select::EmbeddingLane) => {
+                        return self.update(Message::SetEmbeddingLane(index));
                     }
                     Some(Select::Lane) => return self.update(Message::SetLane(index)),
                     Some(Select::Model) => return self.update(Message::SetModel(index)),
@@ -1421,6 +1432,35 @@ impl AppModel {
         }
     }
 
+    fn embedding_endpoint(&self) -> String {
+        match self.config.embedding_lane {
+            1 => self.config.cpu_endpoint.clone(),
+            2 => self.config.nas_endpoint.clone(),
+            _ => self.config.gpu_endpoint.clone(),
+        }
+    }
+
+    fn embedding_model(&self) -> String {
+        if self.config.embedding_lane == 0 {
+            self.config
+                .embedding_model
+                .rsplit('/')
+                .next()
+                .unwrap_or(&self.config.embedding_model)
+                .to_string()
+        } else {
+            self.config.embedding_model.clone()
+        }
+    }
+
+    fn embedding_lane_labels(&self) -> Vec<String> {
+        vec![
+            format!("GPU · {}", short_endpoint(&self.config.gpu_endpoint)),
+            format!("CPU · {}", short_endpoint(&self.config.cpu_endpoint)),
+            format!("NAS · {}", short_endpoint(&self.config.nas_endpoint)),
+        ]
+    }
+
     fn rag_search(&self, args: &serde_json::Value) -> String {
         let Some(index) = &self.rag else {
             return "No project index yet. Tell the owner to run View → Index project.".into();
@@ -1439,8 +1479,8 @@ impl AppModel {
             .clamp(1, 10) as usize;
 
         let vector = match rag::embed_blocking(
-            &self.config.cpu_endpoint,
-            &self.config.embedding_model,
+            &self.embedding_endpoint(),
+            &self.embedding_model(),
             query,
         ) {
             Ok(vector) => vector,
@@ -2602,6 +2642,34 @@ impl AppModel {
             ],
         );
 
+        let retrieval_section = self.settings_section(
+            "Retrieval",
+            vec![
+                self.settings_row(
+                    "Embedding lane",
+                    Some("Where embeddings are computed; GPU is much faster"),
+                    self.select(
+                        Select::EmbeddingLane,
+                        self.embedding_lane_labels(),
+                        self.config.embedding_lane.min(2),
+                    ),
+                ),
+                self.settings_row(
+                    "Index",
+                    Some(match &self.rag {
+                        Some(index) => "Re-index after large changes",
+                        None => "No index yet for this project",
+                    }),
+                    widget::button::standard(match &self.rag {
+                        Some(index) => format!("Re-index ({} chunks)", index.chunks.len()),
+                        None => "Index project".to_string(),
+                    })
+                    .on_press(Message::IndexProject)
+                    .into(),
+                ),
+            ],
+        );
+
         let about_section = self.settings_section(
             "About",
             vec![self.settings_row(
@@ -2613,12 +2681,13 @@ impl AppModel {
             )],
         );
 
-        widget::column::with_capacity(4)
+        widget::column::with_capacity(5)
             .spacing(18)
             .padding(4)
             .push(appearance)
             .push(window_section)
             .push(notify_section)
+            .push(retrieval_section)
             .push(about_section)
             .into()
     }

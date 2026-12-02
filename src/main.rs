@@ -119,12 +119,23 @@ fn main() -> cosmic::iced::Result {
                     std::env::current_dir().unwrap_or_default()
                 });
                 let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
-                match runtime.block_on(rag::build(
-                    root,
-                    config.cpu_endpoint.clone(),
-                    config.embedding_model.clone(),
-                    false,
-                )) {
+                let endpoint = match config.embedding_lane {
+                    1 => config.cpu_endpoint.clone(),
+                    2 => config.nas_endpoint.clone(),
+                    _ => config.gpu_endpoint.clone(),
+                };
+                let model = if config.embedding_lane == 0 {
+                    config
+                        .embedding_model
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&config.embedding_model)
+                        .to_string()
+                } else {
+                    config.embedding_model.clone()
+                };
+                println!("embedding via {endpoint} · {model}");
+                match runtime.block_on(rag::build(root, endpoint, model, false)) {
                     Ok(index) => println!(
                         "indexed {} chunks, {} dims, {} files",
                         index.chunks.len(),
