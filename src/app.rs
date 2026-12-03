@@ -112,6 +112,8 @@ pub struct AppModel {
     permissions: permissions::Permissions,
     policy_store: permissions::Store,
     permissions_error: Option<String>,
+    config_error: Option<String>,
+    db_error: Option<String>,
     read_allow: HashMap<String, HashSet<PathBuf>>,
     attached_allow: HashSet<PathBuf>,
     model_health: ModelHealth,
@@ -421,7 +423,7 @@ impl cosmic::Application for AppModel {
         core.set_header_title(String::new());
         core.set_show_context(false);
 
-        let config = config::load();
+        let (config, config_error) = config::load_with_errors();
         let cfg_handle = config::handle();
 
         let project = flags
@@ -536,6 +538,8 @@ impl cosmic::Application for AppModel {
             permissions,
             policy_store,
             permissions_error,
+            config_error,
+            db_error: None,
             read_allow: HashMap::new(),
             attached_allow: HashSet::new(),
             model_health: ModelHealth::Unknown,
@@ -544,7 +548,14 @@ impl cosmic::Application for AppModel {
         };
 
         let mut app = app;
-        app.db = Db::open();
+        match Db::open_result() {
+            Ok(db) => app.db = Some(db),
+            Err(why) => {
+                eprintln!("{why}");
+                app.db = None;
+                app.db_error = Some(why);
+            }
+        }
         if let Some(db) = &app.db {
             app.assistants = db.assistants();
             if app.assistants.is_empty() {
@@ -2542,10 +2553,22 @@ impl cosmic::Application for AppModel {
                                 format!("error: {why}")
                             }
                         };
+                        // Remember this approval in global config (auditable + revocable).
+                        let global = self.policy_store.global_path.clone();
+                        let _ = permissions::grant_policy(&global, "write", "allow");
+                        self.reload_permissions();
                         self.finish_tool(outcome)
                     }
                     Some(Approval::Action(plan)) => {
                         let label = plan.tool.clone();
+                        // Remember exec vs git approval in global config.
+                        let key = match label.as_str() {
+                            "shell.exec" => "exec",
+                            _ => "git",
+                        };
+                        let global = self.policy_store.global_path.clone();
+                        let _ = permissions::grant_policy(&global, key, "allow");
+                        self.reload_permissions();
                         let toast = self.toast(format!("Running {label}…"));
                         let task = Task::perform(tools::run_action(plan), Message::ActionDone)
                             .map(cosmic::Action::App);
@@ -3342,6 +3365,28 @@ impl AppModel {
                 };
                 match tools::prepare_write(&root, &name, &args) {
                     Ok(plan) => {
+                        // Saved "always allow" in global config: apply without
+                        // re-asking, but still validate + audit every change.
+                        if self.permissions.write == PermPolicy::Allow {
+                            let outcome = match tools::apply(&plan) {
+                                Ok(()) => {
+                                    tools::audit(&plan, true);
+                                    for tab in &mut self.tabs {
+                                        if tab.path() == plan.path
+                                            && let Some(doc) = tab.doc_mut()
+                                        {
+                                            tab::reload_if_clean(doc);
+                                        }
+                                    }
+                                    format!("applied ({} bytes written)", plan.new.len())
+                                }
+                                Err(why) => {
+                                    tools::audit(&plan, false);
+                                    format!("error: {why}")
+                                }
+                            };
+                            return self.finish_tool(outcome);
+                        }
                         self.pending_approval = Some(Approval::Write(plan));
                         return Task::none();
                     }
@@ -3357,6 +3402,16 @@ impl AppModel {
                 };
                 match tools::prepare_action(&root, &name, &args) {
                     Ok(plan) => {
+                        // Saved "always allow" in global config: run without
+                        // re-asking, but still validate + audit every action.
+                        let allowed = match name.as_str() {
+                            "shell.exec" => self.permissions.exec == PermPolicy::Allow,
+                            _ => self.permissions.git == PermPolicy::Allow,
+                        };
+                        if allowed {
+                            return Task::perform(tools::run_action(plan), Message::ActionDone)
+                                .map(cosmic::Action::App);
+                        }
                         self.pending_approval = Some(Approval::Action(plan));
                         return Task::none();
                     }
@@ -4749,7 +4804,7 @@ impl AppModel {
 
         // Honesty / verification rules.
         sections.push(
-            "Permissions: file contents are permission-gated. file.read may pause for the owner to approve; once the owner approves a read it is remembered and not asked again. search.text or rag.search return locations only unless content search is allowed. If a read is denied, ask which files the owner wants to share. Never invent file contents, tool results, or test output."
+            "Permissions: file contents are permission-gated. file.read may pause for the owner to approve; once the owner approves a read it is remembered and not asked again. search.text or rag.search return locations only unless content search is allowed. If a read is denied, ask which files the owner wants to share. Never invent file contents, tool results, or test output. Write/command actions are permission-gated and approvals are remembered in global config; every action is audited."
                 .to_string(),
         );
         sections.push(
@@ -4952,7 +5007,7 @@ impl AppModel {
         ));
         rows.push(self.settings_row_owned(
             format!("Effective for {assistant}"),
-            Some("Reads ask unless a rule allows or denies them".to_string()),
+            Some("Reads ask once then remember; writes/actions persist allow; secrets stay denied".to_string()),
             widget::button::standard("Reload")
                 .on_press(Message::ReloadPermissions)
                 .into(),
@@ -5401,9 +5456,29 @@ impl AppModel {
             )],
         );
 
-        widget::column::with_capacity(8)
+        let mut column = widget::column::with_capacity(10)
             .spacing(18)
-            .padding(4)
+            .padding(4);
+        // Surface config / database problems that used to be silently swallowed.
+        for (title, error) in [
+            ("Config error", &self.config_error),
+            ("Database error", &self.db_error),
+        ] {
+            if let Some(error) = error {
+                column = column.push(
+                    widget::container(
+                        widget::column::with_capacity(2)
+                            .spacing(4)
+                            .push(widget::text::heading(title).size(self.fs(14.0)))
+                            .push(widget::text(error.clone()).size(self.fs(12.0))),
+                    )
+                    .class(cosmic::style::Container::Card)
+                    .padding(10)
+                    .width(Length::Fill),
+                );
+            }
+        }
+        column
             .push(appearance)
             .push(window_section)
             .push(notify_section)

@@ -10,10 +10,15 @@ pub struct Db {
 }
 
 impl Db {
-    pub fn open() -> Option<Self> {
-        let dir = dirs::data_dir()?.join("cossi");
-        std::fs::create_dir_all(&dir).ok()?;
-        let conn = Connection::open(dir.join("cossi.db")).ok()?;
+    /// Open the database, returning the underlying error instead of silently
+    /// falling back to `None`.
+    pub fn open_result() -> Result<Self, String> {
+        let dir = dirs::data_dir()
+            .ok_or_else(|| "no data directory available".to_string())?
+            .join("cossi");
+        std::fs::create_dir_all(&dir).map_err(|why| format!("could not create data dir {}: {why}", dir.display()))?;
+        let conn = Connection::open(dir.join("cossi.db"))
+            .map_err(|why| format!("could not open database {}: {why}", dir.join("cossi.db").display()))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              CREATE TABLE IF NOT EXISTS messages (
@@ -43,8 +48,8 @@ impl Db {
                  last_opened TEXT NOT NULL DEFAULT (datetime('now'))
              );",
         )
-        .ok()?;
-        Some(Self { conn })
+        .map_err(|why| format!("could not initialise database: {why}"))?;
+        Ok(Self { conn })
     }
 
     pub fn messages(&self, project: &str) -> Vec<(String, String)> {
@@ -63,10 +68,12 @@ impl Db {
     }
 
     pub fn add(&self, project: &str, role: &str, content: &str) {
-        let _ = self.conn.execute(
+        if let Err(why) = self.conn.execute(
             "INSERT INTO messages (project, role, content) VALUES (?1, ?2, ?3)",
             params![project, role, content],
-        );
+        ) {
+            eprintln!("failed to save message: {why}");
+        }
     }
 
     pub fn clear(&self, project: &str) {

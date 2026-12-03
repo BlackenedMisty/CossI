@@ -191,21 +191,6 @@ impl PermissionFile {
         for (owner, permission) in std::iter::once(("permission", &self.permission))
             .chain(self.assistants.iter().map(|(id, p)| (id.as_str(), p)))
         {
-            if permission.write == Some(Policy::Allow) {
-                return Err(format!(
-                    "{owner}: write cannot be \"allow\"; use \"ask\" or \"deny\""
-                ));
-            }
-            if permission.exec == Some(Policy::Allow) {
-                return Err(format!(
-                    "{owner}: exec cannot be \"allow\"; use \"ask\" or \"deny\""
-                ));
-            }
-            if permission.git == Some(Policy::Allow) {
-                return Err(format!(
-                    "{owner}: git cannot be \"allow\"; use \"ask\" or \"deny\""
-                ));
-            }
             if let Some(rules) = &permission.read {
                 RuleSet::compile(rules)
                     .map_err(|why| format!("{owner}: {why}"))?;
@@ -518,6 +503,34 @@ pub fn grant_read_allow(global_path: &Path, relative: &str) -> Result<(), String
     std::fs::write(global_path, body).map_err(|why| why.to_string())
 }
 
+/// Persist `allow` for a top-level permission key (`read`, `write`, `exec`,
+/// `git`, `list`, `search`) in the global permissions file. Nothing is hidden:
+/// every action is still audited, and the user can revoke by editing the file.
+pub fn grant_policy(global_path: &Path, key: &str, value: &str) -> Result<(), String> {
+    let mut value_json: serde_json::Value = if global_path.is_file() {
+        let text = std::fs::read_to_string(global_path).map_err(|why| why.to_string())?;
+        serde_json::from_str(&text).map_err(|why| why.to_string())?
+    } else {
+        serde_json::from_str(DEFAULT_GLOBAL).map_err(|why| why.to_string())?
+    };
+    let root = value_json
+        .as_object_mut()
+        .ok_or_else(|| "permissions root must be a JSON object".to_string())?;
+    root.entry("version").or_insert(serde_json::json!(1));
+    let permission = root
+        .entry("permission")
+        .or_insert_with(|| serde_json::json!({}));
+    let permission = permission
+        .as_object_mut()
+        .ok_or_else(|| "permission must be a JSON object".to_string())?;
+    permission.insert(key.to_string(), serde_json::json!(value));
+    if let Some(parent) = global_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|why| why.to_string())?;
+    }
+    let body = serde_json::to_string_pretty(&value_json).map_err(|why| why.to_string())?;
+    std::fs::write(global_path, body).map_err(|why| why.to_string())
+}
+
 pub fn write_default(path: &Path, project: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|why| why.to_string())?;
@@ -564,14 +577,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_allow_for_mutations() {
+    fn allows_persisted_allow_for_mutations() {
+        // write/exec/git may now be saved as "allow" (approvals persisted);
+        // every action is still audited and can be revoked.
         let file: PermissionFile =
-            serde_json::from_str(r#"{"permission": {"write": "allow"}}"#).unwrap();
-        assert!(file.validate().is_err());
-
-        let file: PermissionFile =
-            serde_json::from_str(r#"{"permission": {"exec": "allow"}}"#).unwrap();
-        assert!(file.validate().is_err());
+            serde_json::from_str(r#"{"permission": {"write": "allow", "exec": "allow", "git": "allow"}}"#).unwrap();
+        assert!(file.validate().is_ok());
+        assert_eq!(file.permission.write, Some(Policy::Allow));
+        assert_eq!(file.permission.exec, Some(Policy::Allow));
+        assert_eq!(file.permission.git, Some(Policy::Allow));
     }
 
     #[test]

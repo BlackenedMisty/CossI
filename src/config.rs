@@ -260,12 +260,40 @@ impl Default for Config {
 
 /// Read the stored configuration, falling back to defaults.
 pub fn load() -> Config {
-    let Ok(handle) = cosmic_config::Config::new(APP_ID, CONFIG_VERSION) else {
-        return Config::default();
+    load_with_errors().0
+}
+
+/// Read the stored configuration, returning `(config, error)`.
+///
+/// Previously all `cosmic_config` errors were silently discarded; now they are
+/// logged and returned. "Key not configured" (`NotFound`) on first run is not
+/// treated as a real error, but parse/IO/get-key problems are surfaced.
+pub fn load_with_errors() -> (Config, Option<String>) {
+    let handle = match cosmic_config::Config::new(APP_ID, CONFIG_VERSION) {
+        Ok(handle) => handle,
+        Err(why) => {
+            let msg = format!("could not open config directory: {why}");
+            eprintln!("{msg}");
+            return (Config::default(), Some(msg));
+        }
     };
     match Config::get_entry(&handle) {
-        Ok(config) => config,
-        Err((_errors, config)) => config,
+        Ok(config) => (config, None),
+        Err((errors, config)) => {
+            for error in &errors {
+                eprintln!("config: {error}");
+            }
+            let real: Vec<String> = errors
+                .iter()
+                .filter(|error| !matches!(error, cosmic_config::Error::NotFound))
+                .map(|error| error.to_string())
+                .collect();
+            if real.is_empty() {
+                (config, None)
+            } else {
+                (config, Some(real.join("\n")))
+            }
+        }
     }
 }
 
