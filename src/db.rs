@@ -54,6 +54,9 @@ impl Db {
              );",
         )
         .map_err(|why| format!("could not initialise database: {why}"))?;
+        // Migrations for existing databases (ignore "duplicate column" errors).
+        let _ = conn.execute("ALTER TABLE assistants ADD COLUMN fallback_lane INTEGER", []);
+        let _ = conn.execute("ALTER TABLE assistants ADD COLUMN model_locked INTEGER NOT NULL DEFAULT 0", []);
         Ok(Self { conn })
     }
 
@@ -110,13 +113,18 @@ pub struct Assistant {
     pub tools: String,
     pub voice: bool,
     pub kokoro_voice: String,
+    /// Lane to fall back to (e.g. NAS->local) when the primary lane is busy.
+    pub fallback_lane: Option<usize>,
+    /// Model is locked at creation; only `lane`/`fallback_lane` may change.
+    pub model_locked: bool,
 }
 
 impl Db {
     pub fn assistants(&self) -> Vec<Assistant> {
         let Ok(mut statement) = self.conn.prepare(
             "SELECT id, name, model, lane, num_ctx, temperature, top_p, system_prompt,
-                    skills, tools, voice, kokoro_voice
+                    skills, tools, voice, kokoro_voice,
+                    fallback_lane, model_locked
              FROM assistants ORDER BY name",
         ) else {
             return Vec::new();
@@ -136,6 +144,8 @@ impl Db {
                     tools: row.get(9)?,
                     voice: row.get::<_, i64>(10)? != 0,
                     kokoro_voice: row.get(11)?,
+                    fallback_lane: row.get::<_, Option<i64>>(12)?.map(|v| v as usize),
+                    model_locked: row.get::<_, i64>(13)? != 0,
                 })
             })
             .map(|rows| rows.filter_map(Result::ok).collect())
@@ -146,11 +156,12 @@ impl Db {
         let _ = self.conn.execute(
             "INSERT INTO assistants
                 (id, name, model, lane, num_ctx, temperature, top_p, system_prompt,
-                 skills, tools, voice, kokoro_voice)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+                 skills, tools, voice, kokoro_voice, fallback_lane, model_locked)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
              ON CONFLICT(id) DO UPDATE SET
                 name=?2, model=?3, lane=?4, num_ctx=?5, temperature=?6, top_p=?7,
-                system_prompt=?8, skills=?9, tools=?10, voice=?11, kokoro_voice=?12",
+                system_prompt=?8, skills=?9, tools=?10, voice=?11, kokoro_voice=?12,
+                fallback_lane=?13, model_locked=?14",
             params![
                 assistant.id,
                 assistant.name,
@@ -164,6 +175,8 @@ impl Db {
                 assistant.tools,
                 if assistant.voice { 1 } else { 0 },
                 assistant.kokoro_voice,
+                assistant.fallback_lane.map(|v| v as i64),
+                if assistant.model_locked { 1 } else { 0 },
             ],
         );
     }

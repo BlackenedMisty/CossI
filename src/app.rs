@@ -199,6 +199,8 @@ struct TabsFile {
 pub enum Message {
     SetMode(crate::skills::AppMode),
     AddCommand(String),
+    AssistantFallbackLane(Option<usize>),
+    UnloadAssistant,
     SetProject(std::path::PathBuf),
     ToggleExplorer,
     SetLeftView(LeftView),
@@ -593,6 +595,8 @@ impl cosmic::Application for AppModel {
                     tools: "write".into(),
                     voice: app.config.auto_speak,
                     kokoro_voice: app.config.voice_name.clone(),
+                    fallback_lane: None,
+                    model_locked: true,
                 };
                 db.save_assistant(&default);
                 app.assistants.push(default);
@@ -1190,6 +1194,33 @@ impl cosmic::Application for AppModel {
                 Task::none()
             }
 
+            Message::AssistantFallbackLane(lane) => {
+                if let Some(assistant) = &mut self.editing_assistant {
+                    assistant.fallback_lane = lane.map(|v| v.min(2));
+                }
+                Task::none()
+            }
+
+            Message::UnloadAssistant => {
+                // Keep assistants running across swaps; only clear when unloading.
+                self.wire.clear();
+                self.messages.clear();
+                self.attached.clear();
+                self.attached_allow.clear();
+                self.attached_selection = None;
+                self.pending_tools = None;
+                self.pending_approval = None;
+                self.tool_rounds = 0;
+                self.chat_error = None;
+                if let Some(key) = self.project_key()
+                    && let Some(db) = &self.db
+                {
+                    db.clear(&key);
+                }
+                self.active_assistant = None;
+                Task::none()
+            }
+
             Message::SetProject(path) => {
                 self.set_project(path);
                 Task::none()
@@ -1653,6 +1684,8 @@ impl cosmic::Application for AppModel {
                     tools: "read".into(),
                     voice: false,
                     kokoro_voice: self.config.voice_name.clone(),
+                    fallback_lane: None,
+                    model_locked: false,
                 });
                 Task::none()
             }
@@ -1722,7 +1755,10 @@ impl cosmic::Application for AppModel {
             }
 
             Message::AssistantModel(value) => {
-                if let Some(assistant) = &mut self.editing_assistant {
+                // Model is locked at creation; it cannot be changed afterward.
+                if let Some(assistant) = &mut self.editing_assistant
+                    && !assistant.model_locked
+                {
                     assistant.model = value;
                 }
                 Task::none()
@@ -1796,6 +1832,11 @@ impl cosmic::Application for AppModel {
                 let Some(assistant) = self.editing_assistant.clone() else {
                     return Task::none();
                 };
+                if let Some(db) = &self.db {
+                    db.save_assistant(&assistant);
+                }
+                let mut assistant = assistant;
+                assistant.model_locked = true;
                 if let Some(db) = &self.db {
                     db.save_assistant(&assistant);
                 }
@@ -2996,6 +3037,7 @@ impl cosmic::Application for AppModel {
 
                 self.wire = wire.clone();
                 self.tool_rounds = 0;
+                let lane = self.active_lane();
 
                 let definitions = self.tool_definitions();
 
@@ -3160,6 +3202,17 @@ impl AppModel {
     fn assistant(&self) -> Option<&Assistant> {
         let id = self.active_assistant.as_ref()?;
         self.assistants.iter().find(|assistant| &assistant.id == id)
+    }
+
+    /// Effective lane, falling back (e.g. NAS->local) when the primary is offline.
+    fn active_lane(&self) -> usize {
+        let primary = self.chat_lane.min(2);
+        if self.model_health == ModelHealth::Offline
+            && let Some(fallback) = self.assistant().and_then(|a| a.fallback_lane)
+        {
+            return fallback.min(2);
+        }
+        primary
     }
 
     fn endpoint_for(&self, lane: usize) -> String {
@@ -4879,12 +4932,13 @@ impl AppModel {
             .unwrap_or_else(|| "an unknown directory".to_string());
 
         let assistant = self.assistant();
+        let name = assistant.map(|a| a.name.as_str()).unwrap_or("CossI");
 
         let mut sections: Vec<String> = Vec::new();
 
         // Base identity + project.
         sections.push(format!(
-            "You are CossI, a coding assistant inside a native COSMIC desktop app. The active project root is {project}. Be concise and practical. When you show code, use fenced blocks with a language tag."
+            "You are {name}, an AI assistant inside the CossI native COSMIC desktop app. The active project root is {project}. Be concise and practical. When you show code, use fenced blocks with a language tag."
         ));
 
         // Per-assistant overrides (previously stored but never applied).
