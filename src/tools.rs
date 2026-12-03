@@ -855,6 +855,9 @@ pub async fn run_action(plan: ActionPlan) -> String {
 }
 
 pub fn audit_action(plan: &ActionPlan, approved: bool, outcome: &str) {
+    if cfg!(test) {
+        return;
+    }
     let Some(dir) = dirs::data_dir().map(|dir| dir.join("cossi")) else {
         return;
     };
@@ -888,6 +891,9 @@ pub fn audit_read(
     decision: &str,
     reason: &str,
 ) {
+    if cfg!(test) {
+        return;
+    }
     let Some(dir) = dirs::data_dir().map(|dir| dir.join("cossi")) else {
         return;
     };
@@ -1040,6 +1046,9 @@ pub fn apply(plan: &WritePlan) -> Result<(), String> {
 }
 
 pub fn audit(plan: &WritePlan, approved: bool) {
+    if cfg!(test) {
+        return;
+    }
     let Some(dir) = dirs::data_dir().map(|dir| dir.join("cossi")) else {
         return;
     };
