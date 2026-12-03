@@ -1,6 +1,6 @@
 # CossI — resume notes
 
-Last commit when this was written: `31ff8c5`.
+Last commit when this was written: `70f0846`.
 Session ended at the user's request (power). Nothing is half-edited: `cargo build` is clean and the app runs.
 
 **Build is warning-free** (21 rustc warnings and 2 unused-dependency warnings cleaned; `anyhow` and `grep` removed).
@@ -46,10 +46,11 @@ cossi toggle                      # restore a hidden window
 
 - Shell: COSMIC window, menubar, icon rail, resizable left panel, centre chat, app text scale, settings, notifications, close-to-background
 - Explorer: `.gitignore`-aware tree, live watcher, git badges
-- **Editor (custom, `src/editor.rs`)**: real line-number gutter, virtualised rows, token colours, current-line highlight, cursor/selection, typing/Enter/Tab/Backspace/Delete, arrows/Home/End/PgUp/PgDn, Shift-select, Ctrl+Z/Y, wheel scroll, click-to-position
+- **Editor (custom, `src/editor.rs`)**: real line-number gutter, virtualised rows, token colours, current-line highlight, cursor/selection, typing/Enter/Tab/Backspace/Delete, arrows/Home/End/PgUp/PgDn, Shift-select, Ctrl+Z/Y, wheel scroll, click-to-position; long lines **word-wrap** and click/cursor mapping accounts for wrapped visual rows.
 - Tabs: code + image tabs, dirty state, close protection, restore on launch; `Ctrl+W/Tab/1-9`
 - Go-to-line (`Ctrl+G`), find & replace (`Ctrl+F`), live Ln/Col
 - Chat: per-project history in SQLite, `@` file autocomplete, attach selection, streaming, markdown, auto-scroll that follows tokens and pauses with a `Jump to latest` button when you scroll up
+- Model status dot in the chat header (and collapsed strip): green = lane reachable and model resident, yellow = lane up but model not loaded (warm), red = lane offline, indeterminate spinner while thinking. `/api/ps` is polled every 5 s, with an in-flight guard.
 - Layout: left rail switches Files / Editor; both keep separate widths (`left_width`, `editor_width`). Chat is the dark centre pane and collapses to a 44px strip; the left panel then fills the window.
 - Files: single click selects and, after 450 ms, inserts `@relative/path` + a chip and focuses chat; double click (≤400 ms) opens the tab in the Editor view. Folders still toggle.
 - Models: one combined picker across GPU, CPU and NAS (`model · LANE`); choosing a model switches the lane and persists both. Store prefixes like `nas:5001/models/` are hidden, aliases collapse per lane, embedding models stay out of chat. Refresh reloads all three lanes.

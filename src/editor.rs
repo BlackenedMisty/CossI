@@ -27,7 +27,7 @@ pub struct Buffer {
 pub struct EditorState {
     pub scroll: usize,
     pub focused: bool,
-    pub hover: Option<(usize, f32)>,
+    pub hover: Option<(usize, f32, f32)>,
 }
 
 impl Buffer {
@@ -316,6 +316,7 @@ pub fn handle_key(
     state: &mut EditorState,
     event: &keyboard::Event,
     rows: usize,
+    chars_per_line: usize,
 ) -> bool {
     let keyboard::Event::KeyPressed {
         key, modifiers, ..
@@ -379,17 +380,66 @@ pub fn handle_key(
         _ => {}
     }
 
-    keep_visible(buffer, state, rows);
+    keep_visible_wrapped(buffer, state, rows, chars_per_line);
     changed
 }
 
-pub fn keep_visible(buffer: &Buffer, state: &mut EditorState, rows: usize) {
-    let line = buffer.cursor.0;
+pub fn line_height(font_size: f32) -> f32 {
+    (font_size * 1.45).max(14.0)
+}
+
+pub fn gutter_width(line_count: usize, font_size: f32) -> f32 {
+    (line_count.max(1).to_string().len() as f32 * font_size * 0.62 + 14.0).max(38.0)
+}
+
+pub fn chars_per_line(width: f32, line_count: usize, font_size: f32) -> usize {
+    let char_width = (font_size * 0.6).max(5.0);
+    let usable = (width - gutter_width(line_count, font_size) - 20.0).max(char_width * 8.0);
+    ((usable / char_width).floor() as usize).max(8)
+}
+
+pub fn wrapped_rows(text: &str, chars_per_line: usize) -> usize {
+    let cpl = chars_per_line.max(8);
+    let chars = text.chars().count();
+    chars.div_ceil(cpl).max(1)
+}
+
+/// Keep the cursor line inside the visible row budget, accounting for wrapped
+/// lines. Lines are counted in visual rows, not logical lines.
+pub fn keep_visible_wrapped(
+    buffer: &Buffer,
+    state: &mut EditorState,
+    rows: usize,
+    chars_per_line: usize,
+) {
+    let rows = rows.max(1);
+    let line = buffer.cursor.0.min(buffer.lines.len().saturating_sub(1));
     if line < state.scroll {
         state.scroll = line;
-    } else if line >= state.scroll + rows {
-        state.scroll = line + 1 - rows.max(1);
+        return;
     }
+
+    let mut used = 0usize;
+    let mut end = state.scroll;
+    while end < buffer.lines.len() && used < rows {
+        used += wrapped_rows(&buffer.lines[end], chars_per_line);
+        end += 1;
+    }
+    if line >= state.scroll && line < end {
+        return;
+    }
+
+    let mut start = line;
+    let mut used = wrapped_rows(&buffer.lines[line], chars_per_line);
+    while start > 0 {
+        let previous = wrapped_rows(&buffer.lines[start - 1], chars_per_line);
+        if used + previous > rows {
+            break;
+        }
+        used += previous;
+        start -= 1;
+    }
+    state.scroll = start;
 }
 
 fn token_color(token: &Token, dark: bool) -> Option<Color> {
@@ -516,21 +566,27 @@ pub fn view<'a>(
     buffer: &'a Buffer,
     state: &'a EditorState,
     font_size: f32,
+    width: f32,
     rows: usize,
     is_dark: bool,
     extension: &str,
 ) -> Element<'a, Message> {
-    let line_height = (font_size * 1.45).max(14.0);
+    let line_height = line_height(font_size);
+    let chars_per_line = chars_per_line(width, buffer.lines.len(), font_size);
 
     let start = state.scroll.min(buffer.lines.len().saturating_sub(1));
-    let end = (start + rows).min(buffer.lines.len());
     let selection = buffer.selection_range();
-    let digits = (buffer.lines.len().max(1).to_string().len() as f32 * font_size * 0.62 + 14.0)
-        .max(38.0);
+    let digits = gutter_width(buffer.lines.len(), font_size);
 
     let mut body_column = widget::column::with_capacity(rows).spacing(0);
+    let mut used_rows = 0usize;
 
-    for line in start..end {
+    for line in start..buffer.lines.len() {
+        if line > start && used_rows >= rows {
+            break;
+        }
+        let visual_rows = wrapped_rows(&buffer.lines[line], chars_per_line);
+        used_rows += visual_rows;
         let current = line == buffer.cursor.0;
         let selected = selection
             .map(|(a, b)| line >= a.0 && line <= b.0)
@@ -560,7 +616,7 @@ pub fn view<'a>(
         let mut row = widget::row::with_capacity(tokens.len() + 2)
             .spacing(0)
             .align_y(cosmic::iced::Alignment::Center)
-            .height(Length::Fixed(line_height));
+            .width(Length::Fill);
 
         let mut column = 0usize;
         for (text, token) in &tokens {
@@ -609,13 +665,14 @@ pub fn view<'a>(
             cosmic::style::Container::Transparent
         };
 
-        let code_container = widget::container(row)
+        let code_container = widget::container(row.wrap())
             .width(Length::Fill)
             .padding([0u16, 6]);
 
+        let line_height = line_height * visual_rows as f32;
         let line_row = widget::row::with_capacity(2)
             .height(Length::Fixed(line_height))
-            .align_y(cosmic::iced::Alignment::Center)
+            .align_y(cosmic::iced::Alignment::Start)
             .push(number)
             .push(code_container);
 
@@ -623,7 +680,7 @@ pub fn view<'a>(
             widget::container(
                 widget::mouse_area(line_row)
                     .on_press(Message::EditorClick(line))
-                    .on_move(move |point| Message::EditorHover(line, point.x)),
+                    .on_move(move |point| Message::EditorHover(line, point.x, point.y)),
             )
             .class(background)
             .width(Length::Fill)
@@ -651,7 +708,8 @@ fn token_text(
 ) -> Element<'static, Message> {
     let mut element = widget::text(text)
         .size(font_size)
-        .font(cosmic::font::mono());
+        .font(cosmic::font::mono())
+        .wrapping(cosmic::iced::widget::text::Wrapping::Word);
     if let Some(color) = token_color(token, is_dark) {
         element = element.class(cosmic::theme::Text::Color(color));
     }

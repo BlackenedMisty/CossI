@@ -32,6 +32,14 @@ const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 const COMPOSER_ID: &str = "cossi-composer";
 const CHAT_SCROLL_ID: &str = "cossi-chat-scroll";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelHealth {
+    Unknown,
+    Offline,
+    Warm,
+    Ready,
+}
+
 pub struct AppModel {
     core: cosmic::Core,
     about: About,
@@ -106,6 +114,8 @@ pub struct AppModel {
     permissions_error: Option<String>,
     read_allow: HashMap<String, HashSet<PathBuf>>,
     attached_allow: HashSet<PathBuf>,
+    model_health: ModelHealth,
+    health_inflight: bool,
     selftest: bool,
 }
 
@@ -246,10 +256,12 @@ pub enum Message {
     EditorClick(usize),
     EditorEnter,
     EditorLeave,
-    EditorHover(usize, f32),
+    EditorHover(usize, f32, f32),
     FocusEditor,
     FocusComposer,
     FetchRuntime,
+    PollHealth,
+    HealthLoaded(usize, bool, bool),
     ImageZoom(f32),
     OpenNewFile,
     OpenNewFolder,
@@ -526,6 +538,8 @@ impl cosmic::Application for AppModel {
             permissions_error,
             read_allow: HashMap::new(),
             attached_allow: HashSet::new(),
+            model_health: ModelHealth::Unknown,
+            health_inflight: false,
             selftest: std::env::var("COSSI_SELFTEST").is_ok(),
         };
 
@@ -590,6 +604,7 @@ impl cosmic::Application for AppModel {
             tasks.push(cosmic::command::set_theme::<Message>(theme));
         }
         tasks.push(app.fetch_all_models());
+        tasks.push(app.update(Message::PollHealth));
 
         if let Some(root) = project {
             tasks.push(
@@ -1024,6 +1039,7 @@ impl cosmic::Application for AppModel {
                 _ => Message::Noop,
             }),
             cosmic::iced::time::every(Duration::from_millis(600)).map(|_| Message::PollWatcher),
+            cosmic::iced::time::every(Duration::from_secs(5)).map(|_| Message::PollHealth),
             cosmic::iced::event::listen_with(key_handler),
             cosmic::iced::event::listen_with(wheel_handler),
             Subscription::run(ollama::service).map(|event| match event {
@@ -1629,6 +1645,7 @@ impl cosmic::Application for AppModel {
                         });
                     }
                     self.reload_permissions();
+                    self.model_health = ModelHealth::Unknown;
                     self.toast(format!("Assistant: {}", assistant.name))
                 } else {
                     Task::none()
@@ -1889,6 +1906,45 @@ impl cosmic::Application for AppModel {
                 Task::none()
             }
 
+            Message::PollHealth => {
+                if self.health_inflight {
+                    return Task::none();
+                }
+                self.health_inflight = true;
+                let endpoint = self.lane_endpoint();
+                let lane = self.chat_lane;
+                let model = self.chat_model.clone();
+                Task::perform(
+                    async move {
+                        match ollama::ps(endpoint).await {
+                            Ok(models) => {
+                                let loaded = model.as_ref().is_some_and(|name| {
+                                    models.iter().any(|running| &running.name == name)
+                                });
+                                (lane, true, loaded)
+                            }
+                            Err(_) => (lane, false, false),
+                        }
+                    },
+                    |(lane, online, loaded)| Message::HealthLoaded(lane, online, loaded),
+                )
+                .map(cosmic::Action::App)
+            }
+
+            Message::HealthLoaded(lane, online, loaded) => {
+                self.health_inflight = false;
+                if lane == self.chat_lane {
+                    self.model_health = if !online {
+                        ModelHealth::Offline
+                    } else if loaded {
+                        ModelHealth::Ready
+                    } else {
+                        ModelHealth::Warm
+                    };
+                }
+                Task::none()
+            }
+
             Message::FetchRuntime => {
                 let endpoints = [
                     ("gpu", self.config.gpu_endpoint.clone(), 0usize),
@@ -2041,6 +2097,16 @@ impl cosmic::Application for AppModel {
                 if !is_code {
                     return Task::none();
                 }
+                let font_size = self.fs(self.config.editor_font_size);
+                let pane_width = self.editor_pane_width();
+                let line_count = self
+                    .tabs
+                    .get(index)
+                    .and_then(Tab::doc)
+                    .map(|doc| doc.buffer.line_count())
+                    .unwrap_or(1);
+                let chars_per_line =
+                    editor::chars_per_line(pane_width, line_count, font_size);
                 let Some(doc) = self.tabs.get_mut(index).and_then(Tab::doc_mut) else {
                     return Task::none();
                 };
@@ -2049,6 +2115,7 @@ impl cosmic::Application for AppModel {
                     &mut self.editor_state,
                     &event,
                     rows,
+                    chars_per_line,
                 );
                 if changed {
                     doc.dirty = true;
@@ -2057,7 +2124,12 @@ impl cosmic::Application for AppModel {
                     doc.buffer.cursor.0 + 1,
                     doc.buffer.cursor.1 + 1,
                 );
-                editor::keep_visible(&doc.buffer, &mut self.editor_state, rows);
+                editor::keep_visible_wrapped(
+                    &doc.buffer,
+                    &mut self.editor_state,
+                    rows,
+                    chars_per_line,
+                );
                 Task::none()
             }
 
@@ -2076,8 +2148,8 @@ impl cosmic::Application for AppModel {
                 Task::none()
             }
 
-            Message::EditorHover(line, x) => {
-                self.editor_state.hover = Some((line, x));
+            Message::EditorHover(line, x, y) => {
+                self.editor_state.hover = Some((line, x, y));
                 Task::none()
             }
 
@@ -2095,10 +2167,26 @@ impl cosmic::Application for AppModel {
             Message::EditorClick(line) => {
                 self.editor_state.focused = true;
                 cosmic::widget::text_input::notify_focus_change();
-                let width = self.fs(self.config.editor_font_size) * 0.6;
+                let font_size = self.fs(self.config.editor_font_size);
+                let char_width = (font_size * 0.6).max(5.0);
+                let line_height = editor::line_height(font_size);
+                let line_count = self
+                    .active
+                    .and_then(|index| self.tabs.get(index))
+                    .and_then(Tab::doc)
+                    .map(|doc| doc.buffer.line_count())
+                    .unwrap_or(1);
+                let chars_per_line = editor::chars_per_line(
+                    self.editor_pane_width(),
+                    line_count,
+                    font_size,
+                );
+                let digits = editor::gutter_width(line_count, font_size);
                 let column = match self.editor_state.hover {
-                    Some((hover_line, x)) if hover_line == line => {
-                        ((x - 8.0).max(0.0) / width) as usize
+                    Some((hover_line, x, y)) if hover_line == line => {
+                        let visual_row = (y / line_height).floor().max(0.0) as usize;
+                        let code_x = (x - digits - 6.0).max(0.0);
+                        visual_row * chars_per_line + (code_x / char_width) as usize
                     }
                     _ => 0,
                 };
@@ -2174,6 +2262,16 @@ impl cosmic::Application for AppModel {
                     return Task::none();
                 };
                 let rows = self.editor_rows();
+                let font_size = self.fs(self.config.editor_font_size);
+                let pane_width = self.editor_pane_width();
+                let line_count = self
+                    .tabs
+                    .get(index)
+                    .and_then(Tab::doc)
+                    .map(|doc| doc.buffer.line_count())
+                    .unwrap_or(1);
+                let chars_per_line =
+                    editor::chars_per_line(pane_width, line_count, font_size);
                 let Some(doc) = self.tabs.get_mut(index).and_then(Tab::doc_mut) else {
                     return Task::none();
                 };
@@ -2181,7 +2279,12 @@ impl cosmic::Application for AppModel {
                 let target = line.clamp(1, total);
                 doc.buffer.goto_line(target);
                 self.cursor = (target, 1);
-                editor::keep_visible(&doc.buffer, &mut self.editor_state, rows);
+                editor::keep_visible_wrapped(
+                    &doc.buffer,
+                    &mut self.editor_state,
+                    rows,
+                    chars_per_line,
+                );
                 self.editor_dialog = None;
                 Task::none()
             }
@@ -2591,7 +2694,8 @@ impl cosmic::Application for AppModel {
                     config.chat_lane = lane;
                     config.chat_model = name;
                 });
-                Task::none()
+                self.model_health = ModelHealth::Unknown;
+                self.update(Message::PollHealth)
             }
 
             Message::ToggleMenu(id) => {
@@ -3811,6 +3915,14 @@ impl AppModel {
         }
     }
 
+    fn editor_pane_width(&self) -> f32 {
+        if self.right_open {
+            self.left_view_width()
+        } else {
+            (self.window_width - 44.0 - 44.0).max(360.0)
+        }
+    }
+
     fn left_pane_width(&self) -> Length {
         if self.right_open {
             Length::Fixed(self.left_view_width())
@@ -3918,6 +4030,7 @@ impl AppModel {
                     &doc.buffer,
                     &self.editor_state,
                     self.fs(self.config.editor_font_size),
+                    self.editor_pane_width(),
                     self.editor_rows(),
                     self.is_dark(),
                     &extension,
@@ -4119,9 +4232,11 @@ impl AppModel {
 
     fn chat_strip(&self) -> Element<'_, Message> {
         widget::container(
-            widget::column::with_capacity(1)
+            widget::column::with_capacity(2)
+                .spacing(8)
                 .padding(6)
                 .align_x(Alignment::Center)
+                .push(self.model_status())
                 .push(
                     widget::button::icon(icon::from_name("chat-symbolic"))
                         .on_press(Message::ToggleChat)
@@ -4145,9 +4260,10 @@ impl AppModel {
             })
             .or(if model_names.is_empty() { None } else { Some(0) });
 
-        let header = widget::row::with_capacity(3)
+        let header = widget::row::with_capacity(4)
             .align_y(Alignment::Center)
             .spacing(6)
+            .push(self.model_status())
             .push(widget::text::heading("Chat").size(self.fs(16.0)))
             .push(widget::space::horizontal())
             .push(
@@ -4437,6 +4553,55 @@ impl AppModel {
 
     fn model_choices(&self) -> Vec<ollama::ModelChoice> {
         ollama::build_model_choices(&self.lane_models)
+    }
+
+    fn model_status(&self) -> Element<'_, Message> {
+        if self.streaming {
+            return widget::tooltip::tooltip(
+                widget::progress_bar::indeterminate_circular().size(16.0),
+                widget::text("Thinking").size(self.fs(11.0)),
+                widget::tooltip::Position::Bottom,
+            )
+            .into();
+        }
+
+        let (color, label) = match self.model_health {
+            ModelHealth::Ready => (
+                cosmic::iced::Color::from_rgb(0.30, 0.78, 0.45),
+                "Model ready",
+            ),
+            ModelHealth::Warm => (
+                cosmic::iced::Color::from_rgb(0.95, 0.75, 0.25),
+                "Model warm — not loaded",
+            ),
+            ModelHealth::Offline => (
+                cosmic::iced::Color::from_rgb(0.92, 0.35, 0.35),
+                "Model offline",
+            ),
+            ModelHealth::Unknown => (
+                cosmic::iced::Color::from_rgb(0.55, 0.57, 0.62),
+                "Checking model…",
+            ),
+        };
+
+        let dot = widget::container(widget::space::horizontal())
+            .width(Length::Fixed(10.0))
+            .height(Length::Fixed(10.0))
+            .style(move |_theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                background: Some(color.into()),
+                border: cosmic::iced::Border {
+                    radius: 10.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+
+        widget::tooltip::tooltip(
+            dot,
+            widget::text(label).size(self.fs(11.0)),
+            widget::tooltip::Position::Bottom,
+        )
+        .into()
     }
 
     fn assistant_key(&self) -> String {
