@@ -12,6 +12,7 @@ use crate::notify;
 use crate::ollama::{self, ChatMessage, ChatRequest, RemoteModel, RunningModel, ToolCall};
 use crate::permissions::{self, Policy as PermPolicy};
 use crate::rag;
+use crate::roleplay::{self, Role as RoleplayRole, RoleplayState, Turn as RoleplayTurn};
 use crate::stt;
 use crate::tab::{self, Tab};
 use crate::tools;
@@ -102,6 +103,8 @@ pub struct AppModel {
     rag: Option<rag::RagIndex>,
     knowledge: Option<rag::RagIndex>,
     last_action_tool: Option<String>,
+    roleplay: RoleplayState,
+    roleplay_tx: Option<mpsc::Sender<ChatRequest>>,
     index_job: Option<u64>,
     speaking: Option<std::process::Child>,
     tts_busy: bool,
@@ -154,6 +157,7 @@ pub enum Select {
     Model,
     Mode,
     AssistantFallbackLane,
+    RoleplayCharacter,
 }
 
 struct PendingTools {
@@ -201,6 +205,17 @@ struct TabsFile {
 #[derive(Debug, Clone)]
 pub enum Message {
     SetMode(crate::skills::AppMode),
+    OpenRoleplay,
+    RoleplayReady(mpsc::Sender<ChatRequest>),
+    RoleplayPick(usize),
+    RoleplayComposer(String),
+    RoleplayEmotion(usize, bool),
+    RoleplayIntensity(usize, u8),
+    RoleplayReset,
+    RoleplaySend,
+    RoleplayDelta(String),
+    RoleplayDone,
+    RoleplayError(String),
     AddCommand(String),
     AssistantFallbackLane(Option<usize>),
     UnloadAssistant,
@@ -423,6 +438,7 @@ pub enum ContextPage {
     Settings,
     About,
     Permissions,
+    Roleplay,
 }
 
 impl cosmic::Application for AppModel {
@@ -557,6 +573,8 @@ impl cosmic::Application for AppModel {
             rag: None,
             knowledge: None,
             last_action_tool: None,
+            roleplay: RoleplayState::default(),
+            roleplay_tx: None,
             index_job: None,
             speaking: None,
             tts_busy: false,
@@ -692,6 +710,13 @@ impl cosmic::Application for AppModel {
                     .spacing(10)
                     .push(widget::text::title3("Permissions").size(self.fs(20.0)))
                     .push(widget::scrollable(self.permissions_view())),
+                Message::CloseContext,
+            ),
+            ContextPage::Roleplay => context_drawer::context_drawer(
+                widget::column::with_capacity(2)
+                    .spacing(10)
+                    .push(widget::text::title3("Roleplay").size(self.fs(20.0)))
+                    .push(widget::scrollable(self.roleplay_view())),
                 Message::CloseContext,
             ),
         })
@@ -1080,6 +1105,15 @@ impl cosmic::Application for AppModel {
                 ollama::Event::Done => Message::ChatDone,
                 ollama::Event::Error(error) => Message::ChatError(error),
             }),
+            // Independent, dedicated stream for the roleplay panel so its
+            // conversation never mixes with the coding chat.
+            Subscription::run(ollama::service).map(|event| match event {
+                ollama::Event::Ready(tx) => Message::RoleplayReady(tx),
+                ollama::Event::Delta(delta) => Message::RoleplayDelta(delta),
+                ollama::Event::Done => Message::RoleplayDone,
+                ollama::Event::Error(error) => Message::RoleplayError(error),
+                ollama::Event::ToolCalls(_) => Message::Noop,
+            }),
         ];
         if self.resizing.is_some() {
             subscriptions.push(cosmic::iced::event::listen_with(track_pointer));
@@ -1301,6 +1335,148 @@ impl cosmic::Application for AppModel {
 
             Message::SetProject(path) => {
                 self.set_project(path);
+                Task::none()
+            }
+
+            Message::OpenRoleplay => {
+                self.blur_editor();
+                let (characters, source, err) = roleplay::load();
+                self.roleplay.characters = characters;
+                self.roleplay.source = source;
+                self.roleplay.load_error = err;
+                if self.roleplay.active >= self.roleplay.characters.len() {
+                    self.roleplay.active = 0;
+                }
+                if self.roleplay.turns.is_empty() {
+                    self.roleplay.start_scene();
+                }
+                self.context_page = ContextPage::Roleplay;
+                self.set_show_context(true);
+                Task::none()
+            }
+
+            Message::RoleplayReady(sender) => {
+                self.roleplay_tx = Some(sender);
+                Task::none()
+            }
+
+            Message::RoleplayPick(index) => {
+                self.roleplay.active = index;
+                self.roleplay.start_scene();
+                Task::none()
+            }
+
+            Message::RoleplayComposer(value) => {
+                self.roleplay.composer = value;
+                Task::none()
+            }
+
+            Message::RoleplayEmotion(index, enabled) => {
+                if let Some(c) = self.roleplay.characters.get_mut(self.roleplay.active)
+                    && let Some(e) = c.emotions.get_mut(index)
+                {
+                    e.enabled = enabled;
+                }
+                Task::none()
+            }
+
+            Message::RoleplayIntensity(index, value) => {
+                if let Some(c) = self.roleplay.characters.get_mut(self.roleplay.active)
+                    && let Some(e) = c.emotions.get_mut(index)
+                {
+                    e.intensity = value.min(100);
+                }
+                Task::none()
+            }
+
+            Message::RoleplayReset => {
+                self.roleplay.composer.clear();
+                self.roleplay.start_scene();
+                Task::none()
+            }
+
+            Message::RoleplaySend => {
+                let text = self.roleplay.composer.trim().to_string();
+                if text.is_empty() || self.roleplay.streaming {
+                    return Task::none();
+                }
+                let Some(character) = self.roleplay.character().cloned() else {
+                    return Task::none();
+                };
+                let Some(sender) = self.roleplay_tx.clone() else {
+                    self.roleplay.error = Some("roleplay chat service is starting".into());
+                    return Task::none();
+                };
+                let model = if character.model.trim().is_empty() {
+                    self.chat_model.clone().unwrap_or_default()
+                } else {
+                    character.model.clone()
+                };
+                if model.is_empty() {
+                    self.roleplay.error = Some("no model configured for this character".into());
+                    return Task::none();
+                }
+                self.roleplay.composer.clear();
+                self.roleplay.error = None;
+                self.roleplay.turns.push(RoleplayTurn {
+                    role: RoleplayRole::User,
+                    content: text.clone(),
+                });
+                let system = roleplay::build_system_prompt(&character);
+                let mut wire = vec![ChatMessage::system(system)];
+                let keep = character.turns.unwrap_or(10).max(1) * 2;
+                let skip = self.roleplay.turns.len().saturating_sub(keep);
+                for turn in &self.roleplay.turns[skip..] {
+                    wire.push(ChatMessage {
+                        role: match turn.role {
+                            RoleplayRole::User => "user".into(),
+                            RoleplayRole::Assistant => "assistant".into(),
+                        },
+                        content: turn.content.clone(),
+                        tool_calls: None,
+                        tool_name: None,
+                    });
+                }
+                self.roleplay.turns.push(RoleplayTurn {
+                    role: RoleplayRole::Assistant,
+                    content: String::new(),
+                });
+                self.roleplay.streaming = true;
+                let request = ChatRequest {
+                    endpoint: self.endpoint_for(roleplay::lane_index(&character.lane)),
+                    model,
+                    messages: wire,
+                    context_size: character.context_size.unwrap_or(32768).max(4096),
+                    temperature: character.temperature.unwrap_or(0.8),
+                    top_p: character.top_p.unwrap_or(0.9),
+                    tools: Vec::new(),
+                };
+                Task::perform(
+                    async move {
+                        let _ = sender.send(request).await;
+                    },
+                    |()| Message::Noop,
+                )
+                .map(cosmic::Action::App)
+            }
+
+            Message::RoleplayDelta(delta) => {
+                if let Some(last) = self.roleplay.turns.last_mut()
+                    && last.role == RoleplayRole::Assistant
+                {
+                    last.content.push_str(&delta);
+                }
+                Task::none()
+            }
+
+            Message::RoleplayDone => {
+                self.roleplay.streaming = false;
+                Task::none()
+            }
+
+            Message::RoleplayError(error) => {
+                self.roleplay.streaming = false;
+                self.roleplay.error = Some(error.clone());
                 Task::none()
             }
 
@@ -2961,6 +3137,9 @@ impl cosmic::Application for AppModel {
                         return self.update(Message::SetEmbeddingLane(index));
                     }
                     Some(Select::Model) => return self.update(Message::SetModel(index)),
+                    Some(Select::RoleplayCharacter) => {
+                        return self.update(Message::RoleplayPick(index));
+                    }
                     Some(Select::AssistantFallbackLane) => {
                         let lane = match index {
                             1 => Some(0),
@@ -4152,6 +4331,10 @@ impl AppModel {
                 v.push(MenuEntry::Dynamic(
                     "Assistant settings…".to_string(),
                     Message::OpenSettings,
+                ));
+                v.push(MenuEntry::Dynamic(
+                    "Roleplay panel".to_string(),
+                    Message::OpenRoleplay,
                 ));
                 v.push(MenuEntry::Dynamic(
                     "Unload assistant".to_string(),
@@ -5409,6 +5592,142 @@ impl AppModel {
             column = column.push(row);
         }
 
+        column.into()
+    }
+
+    fn roleplay_view(&self) -> Element<'_, Message> {
+        let mut column = widget::column::with_capacity(10).spacing(10);
+
+        let names: Vec<String> = self
+            .roleplay
+            .characters
+            .iter()
+            .map(|c| format!("{} · {}", c.name, c.role))
+            .collect();
+        column = column.push(self.select(Select::RoleplayCharacter, names, self.roleplay.active));
+        column = column.push(
+            widget::text::caption(format!("characters: {}", self.roleplay.source))
+                .size(self.fs(11.0)),
+        );
+        if let Some(error) = &self.roleplay.load_error {
+            column = column.push(widget::text::caption(error.clone()).size(self.fs(11.0)));
+        }
+
+        if let Some(c) = self.roleplay.character() {
+            let mut card = widget::column::with_capacity(8).spacing(4);
+            card = card.push(widget::text::heading(c.name.clone()).size(self.fs(16.0)));
+            card = card.push(widget::text(c.role.clone()).size(self.fs(13.0)));
+            for line in [&c.bio, &c.archetype, &c.vibe, &c.traits, &c.tips, &c.genre] {
+                if !line.trim().is_empty() {
+                    card = card.push(widget::text::caption(line.clone()).size(self.fs(11.0)));
+                }
+            }
+            card = card.push(
+                widget::text::caption(format!(
+                    "model: {} · lane: {} · words: {}-{} · turns: {}",
+                    if c.model.is_empty() {
+                        "(app model)"
+                    } else {
+                        &c.model
+                    },
+                    c.lane,
+                    c.min_words
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "any".into()),
+                    c.max_words
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "any".into()),
+                    c.turns
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "10".into()),
+                ))
+                .size(self.fs(11.0)),
+            );
+            column = column.push(
+                widget::container(card)
+                    .class(cosmic::style::Container::Card)
+                    .padding(10)
+                    .width(Length::Fill),
+            );
+
+            column = column.push(widget::text::heading("Emotions").size(self.fs(14.0)));
+            for (index, e) in c.emotions.iter().enumerate() {
+                let label = format!("{} {}", e.emoji, e.label);
+                column = column.push(
+                    widget::row::with_capacity(3)
+                        .align_y(Alignment::Center)
+                        .spacing(6)
+                        .push(
+                            widget::toggler(e.enabled)
+                                .on_toggle(move |value| Message::RoleplayEmotion(index, value)),
+                        )
+                        .push(widget::text(label).size(self.fs(12.0)))
+                        .push(widget::slider(
+                            0.0..=100.0,
+                            e.intensity as f32,
+                            move |value| Message::RoleplayIntensity(index, value as u8),
+                        )),
+                );
+            }
+            column = column.push(
+                widget::text::caption(format!(
+                    "Fixed boundaries always apply ({} rules): adults, consensual, fade to black, respect stop/pause, never write your words, no speaker labels.",
+                    roleplay::FIXED_BOUNDARIES.len()
+                ))
+                .size(self.fs(11.0)),
+            );
+        }
+
+        let mut transcript =
+            widget::column::with_capacity(self.roleplay.turns.len() + 1).spacing(6);
+        for turn in &self.roleplay.turns {
+            let who = match turn.role {
+                RoleplayRole::User => "You",
+                RoleplayRole::Assistant => self
+                    .roleplay
+                    .character()
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("Character"),
+            };
+            transcript = transcript.push(
+                widget::container(
+                    widget::column::with_capacity(2)
+                        .spacing(2)
+                        .push(widget::text::caption(who.to_string()).size(self.fs(11.0)))
+                        .push(widget::text(turn.content.clone()).size(self.fs(13.0))),
+                )
+                .width(Length::Fill),
+            );
+        }
+        column = column.push(widget::scrollable(transcript).height(Length::Fixed(240.0)));
+
+        if let Some(error) = &self.roleplay.error {
+            column = column.push(widget::text::caption(error.clone()).size(self.fs(11.0)));
+        }
+
+        column = column.push(
+            widget::text_input("Say something…", &self.roleplay.composer)
+                .on_input(Message::RoleplayComposer)
+                .on_submit(|_| Message::RoleplaySend)
+                .size(self.fs(13.0))
+                .width(Length::Fill),
+        );
+        column = column.push(
+            widget::row::with_capacity(3)
+                .spacing(6)
+                .push(
+                    widget::button::suggested(if self.roleplay.streaming {
+                        "Speaking…"
+                    } else {
+                        "Send"
+                    })
+                    .on_press(Message::RoleplaySend),
+                )
+                .push(widget::button::standard("Reset scene").on_press(Message::RoleplayReset))
+                .push(
+                    widget::button::standard("Reload characters").on_press(Message::OpenRoleplay),
+                ),
+        );
         column.into()
     }
 

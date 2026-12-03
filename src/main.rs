@@ -10,6 +10,7 @@ mod notify;
 mod ollama;
 mod permissions;
 mod rag;
+mod roleplay;
 mod skills;
 mod stt;
 mod tab;
