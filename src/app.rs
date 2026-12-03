@@ -119,7 +119,6 @@ pub enum Select {
     Syntax,
     CloseAction,
     Policy,
-    Lane,
     Model,
 }
 
@@ -278,7 +277,6 @@ pub enum Message {
     ChatError(String),
     FetchModels,
     ModelsLoaded(usize, Result<Vec<RemoteModel>, String>),
-    SetLane(usize),
     SetModel(usize),
     MicPressed,
     HideToBackground,
@@ -539,14 +537,7 @@ impl cosmic::Application for AppModel {
             let theme = app.config.theme.resolve(app.core.system_theme());
             tasks.push(cosmic::command::set_theme::<Message>(theme));
         }
-        let endpoint = app.lane_endpoint();
-        let lane = app.chat_lane;
-        tasks.push(
-            Task::perform(ollama::list_models(endpoint), move |result| {
-                Message::ModelsLoaded(lane, result)
-            })
-            .map(cosmic::Action::App),
-        );
+        tasks.push(app.fetch_all_models());
 
         if let Some(root) = project {
             tasks.push(
@@ -2220,14 +2211,7 @@ impl cosmic::Application for AppModel {
                 self.toast(format!("Chat error: {error}"))
             }
 
-            Message::FetchModels => {
-                let endpoint = self.lane_endpoint();
-                let lane = self.chat_lane;
-                Task::perform(ollama::list_models(endpoint), move |result| {
-                    Message::ModelsLoaded(lane, result)
-                })
-                .map(cosmic::Action::App)
-            }
+            Message::FetchModels => self.fetch_all_models(),
 
             Message::ModelsLoaded(lane, result) => {
                 match result {
@@ -2238,6 +2222,7 @@ impl cosmic::Application for AppModel {
                         self.lane_models[lane] = models;
 
                         if lane == self.chat_lane {
+                            self.chat_error = None;
                             let preferred = self.chat_model.clone().filter(|name| {
                                 self.lane_models[lane]
                                     .iter()
@@ -2248,39 +2233,29 @@ impl cosmic::Application for AppModel {
                             });
                         }
                     }
-                    Err(why) => self.chat_error = Some(why),
+                    Err(why) => {
+                        if lane == self.chat_lane {
+                            self.chat_error =
+                                Some(format!("{} lane: {why}", ollama::lane_label(lane)));
+                        }
+                    }
                 }
 
                 self.maybe_selftest()
             }
 
-            Message::SetLane(index) => {
-                self.chat_lane = index.min(2);
-                let lane = self.chat_lane;
-                self.persist(move |config| config.chat_lane = lane);
-                self.chat_model = None;
-                self.chat_error = None;
-                if self.lane_models.get(lane).is_none_or(Vec::is_empty) {
-                    let endpoint = self.lane_endpoint();
-                    return Task::perform(ollama::list_models(endpoint), move |result| {
-                        Message::ModelsLoaded(lane, result)
-                    })
-                    .map(cosmic::Action::App);
-                }
-                self.chat_model = ollama::pick_default_model(&self.lane_models[lane]);
-                Task::none()
-            }
-
             Message::SetModel(index) => {
-                if let Some(model) = self
-                    .lane_models
-                    .get(self.chat_lane)
-                    .and_then(|models| models.get(index))
-                {
-                    let name = model.name.clone();
-                    self.chat_model = Some(name.clone());
-                    self.persist(move |config| config.chat_model = name);
-                }
+                let Some(choice) = self.model_choices().get(index).cloned() else {
+                    return Task::none();
+                };
+                self.chat_lane = choice.lane;
+                self.chat_model = Some(choice.name.clone());
+                self.chat_error = None;
+                let (lane, name) = (choice.lane, choice.name);
+                self.persist(move |config| {
+                    config.chat_lane = lane;
+                    config.chat_model = name;
+                });
                 Task::none()
             }
 
@@ -2354,7 +2329,6 @@ impl cosmic::Application for AppModel {
                     Some(Select::EmbeddingLane) => {
                         return self.update(Message::SetEmbeddingLane(index));
                     }
-                    Some(Select::Lane) => return self.update(Message::SetLane(index)),
                     Some(Select::Model) => return self.update(Message::SetModel(index)),
                     None => {}
                 }
@@ -3654,17 +3628,14 @@ impl AppModel {
             .into();
         }
 
-        let lanes = self.lane_labels();
-        let lane_index = Some(self.chat_lane.min(lanes.len().saturating_sub(1)));
-        let model_names: Vec<String> = self
-            .lane_models
-            .get(self.chat_lane)
-            .map(|models| models.iter().map(|model| model.name.clone()).collect())
-            .unwrap_or_default();
-        let model_index = self
-            .chat_model
-            .as_ref()
-            .and_then(|name| model_names.iter().position(|model| model == name))
+        let choices = self.model_choices();
+        let model_names: Vec<String> = choices.iter().map(|choice| choice.label.clone()).collect();
+        let model_index = choices
+            .iter()
+            .position(|choice| {
+                choice.lane == self.chat_lane
+                    && self.chat_model.as_deref() == Some(choice.name.as_str())
+            })
             .or(if model_names.is_empty() { None } else { Some(0) });
 
         let header = widget::row::with_capacity(3)
@@ -3695,11 +3666,6 @@ impl AppModel {
                 Select::Assistant,
                 assistant_names,
                 assistant_index.unwrap_or(0),
-            ))
-            .push(self.select(
-                Select::Lane,
-                lanes,
-                lane_index.unwrap_or(0),
             ))
             .push(self.select(
                 Select::Model,
@@ -3753,9 +3719,12 @@ impl AppModel {
                 .push(widget::text::body("Ask about the project, or paste an error.").size(self.fs(14.0)))
                 .push(
                     widget::text::caption(format!(
-                        "{} · {}",
-                        self.lane_endpoint(),
-                        self.chat_model.clone().unwrap_or_else(|| "no model".into())
+                        "{} · {} · {}",
+                        ollama::short_model_name(
+                            self.chat_model.as_deref().unwrap_or("no model")
+                        ),
+                        ollama::lane_label(self.chat_lane),
+                        self.lane_endpoint()
                     ))
                     .size(self.fs(12.0)),
                 );
@@ -3940,12 +3909,26 @@ impl AppModel {
         .into()
     }
 
-    fn lane_labels(&self) -> Vec<String> {
-        vec![
-            format!("GPU · {}", short_endpoint(&self.config.gpu_endpoint)),
-            format!("CPU · {}", short_endpoint(&self.config.cpu_endpoint)),
-            format!("NAS · {}", short_endpoint(&self.config.nas_endpoint)),
-        ]
+    fn model_choices(&self) -> Vec<ollama::ModelChoice> {
+        ollama::build_model_choices(&self.lane_models)
+    }
+
+    fn fetch_all_models(&self) -> Task<cosmic::Action<Message>> {
+        let endpoints = [
+            self.config.gpu_endpoint.clone(),
+            self.config.cpu_endpoint.clone(),
+            self.config.nas_endpoint.clone(),
+        ];
+        let mut tasks = Vec::new();
+        for (lane, endpoint) in endpoints.into_iter().enumerate() {
+            tasks.push(
+                Task::perform(ollama::list_models(endpoint), move |result| {
+                    Message::ModelsLoaded(lane, result)
+                })
+                .map(cosmic::Action::App),
+            );
+        }
+        Task::batch(tasks)
     }
 
     fn lane_endpoint(&self) -> String {
@@ -4207,7 +4190,7 @@ impl AppModel {
                 assistant.name.clone(),
                 Some(format!(
                     "{} · {} · tools {}",
-                    lane_label(assistant.lane),
+                    ollama::lane_label(assistant.lane),
                     assistant.model,
                     assistant.tools
                 )),
@@ -4456,7 +4439,7 @@ impl AppModel {
             };
 
             runtime_rows.push(self.settings_row_owned(
-                format!("{} · {}", lane_label(*lane), model.name),
+                format!("{} · {}", ollama::lane_label(*lane), model.name),
                 Some(format!("{vram:.2} GB VRAM · {remaining}")),
                 widget::row::with_capacity(2)
                     .spacing(6)
@@ -4760,14 +4743,6 @@ fn collect_files(root: &Path) -> Vec<PathBuf> {
 
     files.sort();
     files
-}
-
-fn lane_label(lane: usize) -> &'static str {
-    match lane {
-        1 => "CPU",
-        2 => "NAS",
-        _ => "GPU",
-    }
 }
 
 fn short_endpoint(endpoint: &str) -> String {

@@ -37,6 +37,8 @@ pub enum Command {
     Quit,
     /// List models on every configured lane.
     Lanes,
+    /// List the combined chat model picker (GPU + CPU + NAS).
+    Models,
     /// Speak text with Kokoro (writes and plays a WAV).
     Say {
         /// Text to speak.
@@ -80,6 +82,7 @@ impl std::fmt::Display for Command {
             Self::Toggle => write!(f, "toggle"),
             Self::Quit => write!(f, "quit"),
             Self::Lanes => write!(f, "lanes"),
+            Self::Models => write!(f, "models"),
             Self::Index { .. } => write!(f, "index"),
             Self::Transcribe { .. } => write!(f, "transcribe"),
             Self::Listen { .. } => write!(f, "listen"),
@@ -135,6 +138,39 @@ fn main() -> cosmic::iced::Result {
                             }
                             Err(why) => println!("{name} {endpoint}: ERROR {why}"),
                         }
+                    }
+                });
+                return Ok(());
+            }
+            Command::Models => {
+                let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+                runtime.block_on(async {
+                    let endpoints = [
+                        ("GPU", config.gpu_endpoint.clone()),
+                        ("CPU", config.cpu_endpoint.clone()),
+                        ("NAS", config.nas_endpoint.clone()),
+                    ];
+                    let mut lanes = Vec::new();
+                    for (label, endpoint) in endpoints {
+                        match ollama::list_models(endpoint).await {
+                            Ok(models) => {
+                                println!("{label}: {} models", models.len());
+                                lanes.push(models);
+                            }
+                            Err(why) => {
+                                println!("{label}: ERROR {why}");
+                                lanes.push(Vec::new());
+                            }
+                        }
+                    }
+
+                    let choices = ollama::build_model_choices(&lanes);
+                    println!(
+                        "\n{} chat models across all lanes (embeddings hidden):",
+                        choices.len()
+                    );
+                    for choice in choices {
+                        println!("  {}", choice.label);
                     }
                 });
                 return Ok(());

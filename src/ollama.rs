@@ -97,6 +97,13 @@ pub struct RemoteModel {
     pub size: Option<u64>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ModelChoice {
+    pub lane: usize,
+    pub name: String,
+    pub label: String,
+}
+
 #[derive(Deserialize)]
 struct TagsResponse {
     models: Vec<TagModel>,
@@ -151,6 +158,64 @@ pub async fn list_models(endpoint: String) -> Result<Vec<RemoteModel>, String> {
 
 /// Choose a sensible chat model, preferring instruction-tuned coding models
 /// over roleplay or embedding models that happen to sort first.
+/// Lane label used in pickers and CLI output.
+pub fn lane_label(lane: usize) -> &'static str {
+    match lane {
+        1 => "CPU",
+        2 => "NAS",
+        _ => "GPU",
+    }
+}
+
+/// Strip store prefixes such as `nas:5001/models/` from a model tag.
+pub fn short_model_name(name: &str) -> &str {
+    name.rsplit_once("models/")
+        .map(|(_, short)| short)
+        .unwrap_or(name)
+}
+
+/// One combined list across GPU, CPU and NAS. Native tags win over prefixed
+/// aliases, duplicates inside a lane collapse, and embedding-only models stay
+/// out of the chat picker.
+pub fn build_model_choices(lane_models: &[Vec<RemoteModel>]) -> Vec<ModelChoice> {
+    let mut choices = Vec::new();
+    for (lane, models) in lane_models.iter().enumerate() {
+        let mut ordered: Vec<&RemoteModel> = models.iter().collect();
+        ordered.sort_by(|a, b| {
+            a.name
+                .contains("models/")
+                .cmp(&b.name.contains("models/"))
+                .then(a.name.len().cmp(&b.name.len()))
+                .then(a.name.cmp(&b.name))
+        });
+
+        let mut seen: Vec<String> = Vec::new();
+        for model in ordered {
+            let short = short_model_name(&model.name);
+            if short.to_lowercase().contains("embed") {
+                continue;
+            }
+            if seen.iter().any(|name| name == short) {
+                continue;
+            }
+            seen.push(short.to_string());
+            choices.push(ModelChoice {
+                lane,
+                name: model.name.clone(),
+                label: format!("{short} · {}", lane_label(lane)),
+            });
+        }
+    }
+
+    choices.sort_by(|a, b| {
+        a.label
+            .to_lowercase()
+            .cmp(&b.label.to_lowercase())
+            .then(a.lane.cmp(&b.lane))
+    });
+    choices
+}
+
 pub fn pick_default_model(models: &[RemoteModel]) -> Option<String> {
     const PREFERRED: [&str; 6] = [
         "qwen3.5:4b",
@@ -404,4 +469,64 @@ pub async fn unload(endpoint: String, model: String) -> Result<(), String> {
         .await
         .map_err(|why| why.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(name: &str) -> RemoteModel {
+        RemoteModel {
+            name: name.into(),
+            parameters: None,
+            quantization: None,
+            size: None,
+        }
+    }
+
+    #[test]
+    fn combines_lanes_dedupes_and_hides_embeddings() {
+        let lanes = vec![
+            vec![
+                model("nas:5001/models/qwen3.5:4b"),
+                model("qwen3.5:4b"),
+                model("qwen3-embedding:0.6b"),
+                model("nomic-embed-text:latest"),
+            ],
+            vec![
+                model("10.0.0.10:5001/models/alice:latest"),
+                model("nas:5001/models/alice:latest"),
+                model("nas:5001/models/qwen2.5-coder:14b"),
+            ],
+            vec![
+                model("nas:5001/models/qwen2.5-coder:14b"),
+                model("nas:5001/models/gemma4:latest"),
+            ],
+        ];
+
+        let choices = build_model_choices(&lanes);
+        let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "alice:latest · CPU",
+                "gemma4:latest · NAS",
+                "qwen2.5-coder:14b · CPU",
+                "qwen2.5-coder:14b · NAS",
+                "qwen3.5:4b · GPU",
+            ]
+        );
+
+        // Native tags are preferred over store-prefixed aliases.
+        assert!(
+            choices
+                .iter()
+                .any(|choice| choice.lane == 0 && choice.name == "qwen3.5:4b")
+        );
+        let alice = choices
+            .iter()
+            .find(|choice| choice.lane == 1)
+            .expect("cpu alice");
+        assert_eq!(alice.name, "nas:5001/models/alice:latest");
+    }
 }

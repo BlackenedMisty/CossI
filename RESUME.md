@@ -17,6 +17,7 @@ Launcher installed at `~/.local/bin/cossi` (already on PATH via `.bashrc`/`.prof
 ```bash
 cossi                         # open the current folder, like `code .`
 cossi /path/to/project        # open a specific project
+cossi models                  # list the combined GPU/CPU/NAS chat models
 cossi index /path/to/project  # CLI subcommands stay in the terminal
 cossi quit                    # stop the running instance
 ```
@@ -48,7 +49,8 @@ cossi toggle                      # restore a hidden window
 - **Editor (custom, `src/editor.rs`)**: real line-number gutter, virtualised rows, token colours, current-line highlight, cursor/selection, typing/Enter/Tab/Backspace/Delete, arrows/Home/End/PgUp/PgDn, Shift-select, Ctrl+Z/Y, wheel scroll, click-to-position
 - Tabs: code + image tabs, dirty state, close protection, restore on launch; `Ctrl+W/Tab/1-9`
 - Go-to-line (`Ctrl+G`), find & replace (`Ctrl+F`), live Ln/Col
-- Chat: per-project history in SQLite, `@` file autocomplete, attach selection, streaming, markdown, lane/model pickers
+- Chat: per-project history in SQLite, `@` file autocomplete, attach selection, streaming, markdown
+- Models: one combined picker across GPU, CPU and NAS (`model · LANE`); choosing a model switches the lane and persists both. Store prefixes like `nas:5001/models/` are hidden, aliases collapse per lane, embedding models stay out of chat. Refresh reloads all three lanes.
 - Tools: `file.read`, `dir.list`, `search.text`, `git.status`, `git.diff`, `rag.search`, `file.write`, `file.patch`, `shell.exec`, `git.add`, `git.commit`, `git.push` + native tool calls, 5-round cap
 - Approval gates: unified diff modal for writes; exact-argv preview for exec/git; Apply/Run vs Deny; `audit.jsonl` records both
 - RAG: per-project index, hybrid cosine + keyword, `rag.search`; embeddings on GPU with `num_ctx: 512` (0.03 GB, coexists with chat)
