@@ -205,6 +205,8 @@ pub enum Message {
     AssistantFallbackLane(Option<usize>),
     UnloadAssistant,
     BuildKnowledge,
+    RunSystemCheck,
+    WebCrawlDone(String),
     KnowledgeBuilt(Result<rag::RagIndex, String>),
     SetProject(std::path::PathBuf),
     ToggleExplorer,
@@ -400,12 +402,18 @@ impl MenuAction {
 pub enum MenuId {
     File,
     Edit,
+    Assistants,
+    Models,
+    Knowledge,
+    Mode,
     View,
     Help,
 }
 
 enum MenuEntry {
     Action(&'static str, MenuAction),
+    Dynamic(String, Message),
+    Info(String),
     Divider,
 }
 
@@ -1276,6 +1284,20 @@ impl cosmic::Application for AppModel {
                 }
                 Err(why) => self.toast(format!("Knowledge build failed: {why}")),
             },
+
+            Message::RunSystemCheck => {
+                // Read-only: shows real port/model state, never pulls/loads/starts anything.
+                let root = self.project.clone().unwrap_or_default();
+                let out = tools::execute(&root, "system.check", &serde_json::json!({}));
+                self.messages.push(DisplayMessage {
+                    role: Role::Tool,
+                    content: format!("system.check\n{out}"),
+                    items: Vec::new(),
+                });
+                Task::none()
+            }
+
+            Message::WebCrawlDone(result) => self.finish_tool(result),
 
             Message::SetProject(path) => {
                 self.set_project(path);
@@ -3615,6 +3637,24 @@ impl AppModel {
             }
 
             // Global tools (no project root needed).
+            if name == "web.crawl"
+                && args
+                    .get("deep")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true)
+            {
+                // Deep crawl via gpt-crawler runs off the UI thread.
+                let deep_args = args.clone();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || tools::deep_crawl(&deep_args))
+                            .await
+                            .unwrap_or_else(|why| format!("error: crawl task failed: {why}"))
+                    },
+                    Message::WebCrawlDone,
+                )
+                .map(cosmic::Action::App);
+            }
             if matches!(
                 name.as_str(),
                 "web.search" | "web.fetch" | "web.crawl" | "system.check"
@@ -4034,14 +4074,19 @@ impl AppModel {
     }
 
     fn menu_bar(&self) -> Element<'_, Message> {
+        // Grouped by function (see apps2/docs/apps/menubar.md as the template).
         let roots = [
             (MenuId::File, "File"),
             (MenuId::Edit, "Edit"),
+            (MenuId::Assistants, "Assistants"),
+            (MenuId::Models, "Models"),
+            (MenuId::Knowledge, "Knowledge"),
+            (MenuId::Mode, "Mode"),
             (MenuId::View, "View"),
             (MenuId::Help, "Help"),
         ];
 
-        let mut row = widget::row::with_capacity(4).spacing(2);
+        let mut row = widget::row::with_capacity(8).spacing(2);
 
         for (id, label) in roots {
             let button = widget::button::custom(widget::text(label).size(self.fs(14.0)))
@@ -4064,7 +4109,8 @@ impl AppModel {
         row.into()
     }
 
-    fn menu_entries(id: MenuId) -> Vec<MenuEntry> {
+    fn menu_entries(&self, id: MenuId) -> Vec<MenuEntry> {
+        use crate::skills::AppMode;
         match id {
             MenuId::File => vec![
                 MenuEntry::Action("Save", MenuAction::Save),
@@ -4080,6 +4126,73 @@ impl AppModel {
                 MenuEntry::Action("Find and replace", MenuAction::FindReplace),
                 MenuEntry::Action("Go to line", MenuAction::GoToLine),
             ],
+            // Assistants: each entry shows the assistant AND its locked model;
+            // settings for that assistant live in the settings page.
+            MenuId::Assistants => {
+                let mut v = vec![MenuEntry::Info(
+                    "Switch assistant (model locked)".to_string(),
+                )];
+                for a in &self.assistants {
+                    let active = self.active_assistant.as_deref() == Some(a.id.as_str());
+                    v.push(MenuEntry::Dynamic(
+                        format!(
+                            "{} {} · {}",
+                            if active { "✓" } else { " " },
+                            a.name,
+                            a.model
+                        ),
+                        Message::UseAssistant(a.id.clone()),
+                    ));
+                }
+                v.push(MenuEntry::Divider);
+                v.push(MenuEntry::Dynamic(
+                    "New assistant".to_string(),
+                    Message::NewAssistant,
+                ));
+                v.push(MenuEntry::Dynamic(
+                    "Assistant settings…".to_string(),
+                    Message::OpenSettings,
+                ));
+                v.push(MenuEntry::Dynamic(
+                    "Unload assistant".to_string(),
+                    Message::UnloadAssistant,
+                ));
+                v
+            }
+            // Models: base attrs + where it runs (no model swapping).
+            MenuId::Models => vec![
+                MenuEntry::Info("Model is locked at assistant creation".to_string()),
+                MenuEntry::Dynamic("Model / lane settings…".to_string(), Message::OpenSettings),
+                MenuEntry::Dynamic("Refresh runtime".to_string(), Message::FetchRuntime),
+                MenuEntry::Dynamic(
+                    "System check (ports + loaded models)".to_string(),
+                    Message::RunSystemCheck,
+                ),
+                MenuEntry::Info("Only pull/load/start models when told".to_string()),
+            ],
+            MenuId::Knowledge => vec![
+                MenuEntry::Dynamic("Build knowledge".to_string(), Message::BuildKnowledge),
+                MenuEntry::Action("Index project (embeddings)", MenuAction::IndexProject),
+                MenuEntry::Divider,
+                MenuEntry::Action("Permissions", MenuAction::Permissions),
+                MenuEntry::Info("web.search = DuckDuckGo · web.crawl = gpt-crawler".to_string()),
+            ],
+            MenuId::Mode => vec![
+                MenuEntry::Dynamic(
+                    format!(
+                        "{} Plan — read-only + approvals",
+                        if !self.mode.is_build() { "✓" } else { " " }
+                    ),
+                    Message::SetMode(AppMode::Plan),
+                ),
+                MenuEntry::Dynamic(
+                    format!(
+                        "{} Build — full access in project",
+                        if self.mode.is_build() { "✓" } else { " " }
+                    ),
+                    Message::SetMode(AppMode::Build),
+                ),
+            ],
             MenuId::View => vec![
                 MenuEntry::Action("Files", MenuAction::Files),
                 MenuEntry::Action("Editor", MenuAction::EditorPane),
@@ -4089,10 +4202,7 @@ impl AppModel {
                 MenuEntry::Action("Dark theme", MenuAction::ThemeDark),
                 MenuEntry::Action("Light theme", MenuAction::ThemeLight),
                 MenuEntry::Divider,
-                MenuEntry::Action("Settings", MenuAction::Settings),
-                MenuEntry::Action("Permissions", MenuAction::Permissions),
-                MenuEntry::Divider,
-                MenuEntry::Action("Index project", MenuAction::IndexProject),
+                MenuEntry::Action("Full settings", MenuAction::Settings),
             ],
             MenuId::Help => vec![
                 MenuEntry::Action("About CossI", MenuAction::About),
@@ -4103,12 +4213,12 @@ impl AppModel {
 
     fn menu_panel(&self, id: MenuId) -> Element<'static, Message> {
         let size = self.fs(13.0);
-        let mut column = widget::column::with_capacity(8)
+        let mut column = widget::column::with_capacity(12)
             .spacing(2)
             .padding(6)
             .width(Length::Fixed(230.0));
 
-        for entry in Self::menu_entries(id) {
+        for entry in self.menu_entries(id) {
             match entry {
                 MenuEntry::Divider => {
                     column = column.push(widget::divider::horizontal::light());
@@ -4120,6 +4230,17 @@ impl AppModel {
                             .class(cosmic::style::Button::MenuItem)
                             .on_press(Message::MenuSelect(action)),
                     );
+                }
+                MenuEntry::Dynamic(label, message) => {
+                    column = column.push(
+                        widget::button::custom(widget::text(label.clone()).size(size))
+                            .width(Length::Fill)
+                            .class(cosmic::style::Button::MenuItem)
+                            .on_press(message),
+                    );
+                }
+                MenuEntry::Info(label) => {
+                    column = column.push(widget::text::caption(label.clone()).size(self.fs(11.0)));
                 }
             }
         }
@@ -5159,7 +5280,11 @@ impl AppModel {
                 .to_string(),
         );
         sections.push(
-            "Check the knowledge base first: use knowledge.search / knowledge.get (and rag.search) BEFORE telling the owner you can't do something or asking them. You are capable of searching the internet to find out why something is failing (web search) and of reading the relevant docs; do that before asking. Enforce system checks (ollama ps / ports / memory) to avoid overloading NAS/POP."
+            "Check the knowledge base first: use knowledge.search / knowledge.get (and rag.search) BEFORE telling the owner you can't do something or asking them. You are capable of searching the internet to find out why something is failing (web.search / web.fetch / web.crawl) and of reading the relevant docs; do that before asking."
+                .to_string(),
+        );
+        sections.push(
+            "MODELS: NEVER pull, download, load, start or stop a model or service unless the owner explicitly tells you to. Do not run `ollama pull`, pull-recommended-models.sh, download-comfy-models.sh, refresh-app-ollama.sh, nas-*-start.sh, start-pop-ollama.sh or any start script on your own. system.check is read-only: it reports ports and loaded models, it does NOT start anything. Call system.check before any model action you ARE told to do, and never stack a large model on top of an already loaded one (unload first)."
                 .to_string(),
         );
 

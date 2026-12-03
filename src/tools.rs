@@ -233,12 +233,15 @@ pub fn definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "web.crawl",
-                "description": "Study a site: shallow same-host crawl, extracting page text into the knowledge base (gpt-crawler skill for deeper crawls). Build mode only. Returns paths of saved knowledge docs.",
+                "description": "Study a site deeply: runs gpt-crawler (deep=true, default) into the knowledge base; set deep=false for the built-in shallow same-host crawl. Build mode only. Returns paths + sizes of saved knowledge docs.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "url": {"type": "string", "description": "Starting http(s) URL"},
-                        "max_pages": {"type": "integer", "description": "Max pages 1-20 (default 5)"}
+                        "max_pages": {"type": "integer", "description": "Max pages 1-100 (default 20 for deep, 5 for shallow)"},
+                        "deep": {"type": "boolean", "description": "Use gpt-crawler deep crawl (default true); false = built-in shallow crawl"},
+                        "selector": {"type": "string", "description": "CSS selector for deep crawl (default body)"},
+                        "match": {"type": "string", "description": "URL glob to follow for deep crawl"}
                     },
                     "required": ["url"]
                 }
@@ -1389,6 +1392,148 @@ fn web_crawl(args: &Value) -> Result<String, String> {
         seen.len(),
         saved.join("\n")
     ))
+}
+
+/// Deep crawl via gpt-crawler (`~/Applications/gpt-crawler-main`).
+/// Runs its CLI (`start:cli`) which accepts --url/--match/--selector/
+/// --maxPagesToCrawl/--outputFileName WITHOUT editing config.ts.
+/// Output lands in the CossI knowledge dir so Message::BuildKnowledge embeds it.
+pub fn deep_crawl(args: &Value) -> String {
+    let raw = args.get("url").and_then(Value::as_str).unwrap_or("").trim();
+    if raw.is_empty() {
+        return "error: url is required".into();
+    }
+    let start = match safe_url(raw) {
+        Ok(u) => u,
+        Err(why) => return format!("error: {why}"),
+    };
+    let host = start.host_str().unwrap_or("site").replace('.', "_");
+    let max = args
+        .get("max_pages")
+        .and_then(Value::as_u64)
+        .unwrap_or(20)
+        .clamp(1, 100);
+    let selector = args
+        .get("selector")
+        .and_then(Value::as_str)
+        .unwrap_or("body")
+        .to_string();
+    let match_pat = args
+        .get("match")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let mut u = start.clone();
+            u.set_path("/");
+            u.set_query(None);
+            u.set_fragment(None);
+            format!("{}**", u)
+        });
+
+    let home = match std::env::var("HOME") {
+        Ok(h) => h,
+        Err(why) => return format!("error: no HOME ({why})"),
+    };
+    let crawler = std::path::PathBuf::from(&home)
+        .join("Applications")
+        .join("gpt-crawler-main");
+    if !crawler.is_dir() {
+        return format!(
+            "error: gpt-crawler not found at {} (deep crawl unavailable; use web.crawl with deep:false for the built-in shallow crawl)",
+            crawler.display()
+        );
+    }
+    let out_dir = dirs::data_dir()
+        .map(|d| d.join("cossi").join("knowledge").join("crawls"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".cossi-knowledge/crawls"));
+    if let Err(why) = std::fs::create_dir_all(&out_dir) {
+        return format!("error: could not create {}: {why}", out_dir.display());
+    }
+    let slug: String = start
+        .path()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let base = format!(
+        "{}-{}-gpt",
+        host,
+        slug.trim_matches('_').chars().take(30).collect::<String>()
+    );
+    let output = out_dir.join(format!("{base}.json"));
+    let output_str = output.display().to_string();
+
+    let mut cmd = std::process::Command::new("npm");
+    cmd.current_dir(&crawler)
+        .args([
+            "run",
+            "start:cli",
+            "--",
+            "--url",
+            raw,
+            "--match",
+            &match_pat,
+            "--selector",
+            &selector,
+            "--maxPagesToCrawl",
+            &max.to_string(),
+            "--outputFileName",
+            &output_str,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(why) => return format!("error: could not run gpt-crawler npm start:cli: {why}"),
+    };
+    // Bounded wait so a stuck crawl cannot hang the app forever.
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {}
+            Err(why) => return format!("error: gpt-crawler wait failed: {why}"),
+        }
+        if started.elapsed() > std::time::Duration::from_secs(300) {
+            let _ = child.kill();
+            return format!("error: gpt-crawler timed out after 300s for {raw}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    let waited = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(why) => return format!("error: gpt-crawler output unreadable: {why}"),
+    };
+    let stdout = String::from_utf8_lossy(&waited.stdout);
+    let stderr = String::from_utf8_lossy(&waited.stderr);
+    if !status.success() {
+        return format!(
+            "error: gpt-crawler exited {status}\nstdout: {}\nstderr: {}",
+            stdout.chars().take(1500).collect::<String>(),
+            stderr.chars().take(1500).collect::<String>()
+        );
+    }
+    // gpt-crawler appends -1.json (and more if it batches).
+    let mut saved = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&out_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with(&base) {
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                saved.push(format!("- {} ({} bytes)", e.path().display(), size));
+            }
+        }
+    }
+    saved.sort();
+    if saved.is_empty() {
+        return format!(
+            "web.crawl (gpt-crawler) finished for {raw} but wrote no output.\nstdout: {}",
+            stdout.chars().take(1000).collect::<String>()
+        );
+    }
+    format!(
+        "web.crawl (deep gpt-crawler) studied {raw} (match {match_pat}, max {max} pages):\n{}\nRun Build knowledge to embed these docs.",
+        saved.join("\n")
+    )
 }
 
 /// Hard-coded system check: ports + loaded models. Call before loading/starting models.
