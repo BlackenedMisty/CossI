@@ -57,6 +57,8 @@ impl Db {
         // Migrations for existing databases (ignore "duplicate column" errors).
         let _ = conn.execute("ALTER TABLE assistants ADD COLUMN fallback_lane INTEGER", []);
         let _ = conn.execute("ALTER TABLE assistants ADD COLUMN model_locked INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE assistants ADD COLUMN knowledge_paths TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE assistants ADD COLUMN init_files TEXT NOT NULL DEFAULT ''", []);
         Ok(Self { conn })
     }
 
@@ -117,6 +119,10 @@ pub struct Assistant {
     pub fallback_lane: Option<usize>,
     /// Model is locked at creation; only `lane`/`fallback_lane` may change.
     pub model_locked: bool,
+    /// Knowledge sources to embed for this assistant (e.g. plans.md, NAS runbook, ~/dev/playground).
+    pub knowledge_paths: Vec<String>,
+    /// Init files pulled on start (plans.md, AGENTS.md, SKILL.md, DAZ_LINE.md...).
+    pub init_files: Vec<String>,
 }
 
 impl Db {
@@ -124,7 +130,7 @@ impl Db {
         let Ok(mut statement) = self.conn.prepare(
             "SELECT id, name, model, lane, num_ctx, temperature, top_p, system_prompt,
                     skills, tools, voice, kokoro_voice,
-                    fallback_lane, model_locked
+                    fallback_lane, model_locked, knowledge_paths, init_files
              FROM assistants ORDER BY name",
         ) else {
             return Vec::new();
@@ -146,6 +152,8 @@ impl Db {
                     kokoro_voice: row.get(11)?,
                     fallback_lane: row.get::<_, Option<i64>>(12)?.map(|v| v as usize),
                     model_locked: row.get::<_, i64>(13)? != 0,
+                    knowledge_paths: parse_csv(row.get::<_, String>(14)?),
+                    init_files: parse_csv(row.get::<_, String>(15)?),
                 })
             })
             .map(|rows| rows.filter_map(Result::ok).collect())
@@ -156,12 +164,12 @@ impl Db {
         let _ = self.conn.execute(
             "INSERT INTO assistants
                 (id, name, model, lane, num_ctx, temperature, top_p, system_prompt,
-                 skills, tools, voice, kokoro_voice, fallback_lane, model_locked)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+                 skills, tools, voice, kokoro_voice, fallback_lane, model_locked, knowledge_paths, init_files)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
              ON CONFLICT(id) DO UPDATE SET
                 name=?2, model=?3, lane=?4, num_ctx=?5, temperature=?6, top_p=?7,
                 system_prompt=?8, skills=?9, tools=?10, voice=?11, kokoro_voice=?12,
-                fallback_lane=?13, model_locked=?14",
+                fallback_lane=?13, model_locked=?14, knowledge_paths=?15, init_files=?16",
             params![
                 assistant.id,
                 assistant.name,
@@ -177,6 +185,8 @@ impl Db {
                 assistant.kokoro_voice,
                 assistant.fallback_lane.map(|v| v as i64),
                 if assistant.model_locked { 1 } else { 0 },
+                assistant.knowledge_paths.join(","),
+                assistant.init_files.join(","),
             ],
         );
     }
@@ -193,4 +203,8 @@ pub fn project_key(path: &PathBuf) -> String {
         .unwrap_or_else(|_| path.clone())
         .display()
         .to_string()
+}
+
+fn parse_csv(s: String) -> Vec<String> {
+    s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
 }

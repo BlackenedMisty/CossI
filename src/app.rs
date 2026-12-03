@@ -100,6 +100,7 @@ pub struct AppModel {
     allow_writes: bool,
     cursor: (usize, usize),
     rag: Option<rag::RagIndex>,
+    knowledge: Option<rag::RagIndex>,
     index_job: Option<u64>,
     speaking: Option<std::process::Child>,
     tts_busy: bool,
@@ -201,6 +202,8 @@ pub enum Message {
     AddCommand(String),
     AssistantFallbackLane(Option<usize>),
     UnloadAssistant,
+    BuildKnowledge,
+    KnowledgeBuilt(Result<rag::RagIndex, String>),
     SetProject(std::path::PathBuf),
     ToggleExplorer,
     SetLeftView(LeftView),
@@ -542,6 +545,7 @@ impl cosmic::Application for AppModel {
             allow_writes: true,
             cursor: (1, 1),
             rag: None,
+            knowledge: None,
             index_job: None,
             speaking: None,
             tts_busy: false,
@@ -597,6 +601,8 @@ impl cosmic::Application for AppModel {
                     kokoro_voice: app.config.voice_name.clone(),
                     fallback_lane: None,
                     model_locked: true,
+                    knowledge_paths: Vec::new(),
+                    init_files: Vec::new(),
                 };
                 db.save_assistant(&default);
                 app.assistants.push(default);
@@ -1221,6 +1227,44 @@ impl cosmic::Application for AppModel {
                 Task::none()
             }
 
+            Message::BuildKnowledge => {
+                // Collect + embed knowledge (apps + apps2 + 3JS + scripts + plans/skills + per-assistant paths).
+                let sources = self.knowledge_sources();
+                let endpoint = self.embedding_endpoint();
+                let model = self.embedding_model();
+                let toast = self.toast("Building knowledge embeddings…");
+                let build = Task::perform(
+                    async move {
+                        let dir = knowledge_dir();
+                        let _ = std::fs::create_dir_all(&dir);
+                        // merge collected sources under knowledge/collected for embedding
+                        let mut roots = vec![dir.clone()];
+                        roots.extend(sources.into_iter().map(std::path::PathBuf::from));
+                        let mut acc: Option<rag::RagIndex> = None;
+                        for root in roots {
+                            if !root.exists() { continue; }
+                            match rag::build(root, endpoint.clone(), model.clone(), false).await {
+                                Ok(index) => { acc = Some(match acc { None => index, Some(a) => merge_rag(a, index) }); }
+                                Err(_) => {}
+                            }
+                        }
+                        acc.ok_or_else(|| "no knowledge sources to index".to_string())
+                    },
+                    |result| match result {
+                        Ok(index) => Message::KnowledgeBuilt(Ok(index)),
+                        Err(why) => Message::KnowledgeBuilt(Err(why)),
+                    },
+                ).map(cosmic::Action::App);
+                return Task::batch([toast, build]);
+            }
+
+            Message::KnowledgeBuilt(result) => {
+                match result {
+                    Ok(index) => { self.knowledge = Some(index); self.toast("Knowledge embeddings ready") }
+                    Err(why) => self.toast(format!("Knowledge build failed: {why}")),
+                }
+            }
+
             Message::SetProject(path) => {
                 self.set_project(path);
                 Task::none()
@@ -1686,6 +1730,8 @@ impl cosmic::Application for AppModel {
                     kokoro_voice: self.config.voice_name.clone(),
                     fallback_lane: None,
                     model_locked: false,
+                    knowledge_paths: Vec::new(),
+                    init_files: Vec::new(),
                 });
                 Task::none()
             }
@@ -3535,8 +3581,10 @@ impl AppModel {
                 }
             }
 
-            let result = if name == "rag.search" || name == "knowledge.search" {
+            let result = if name == "rag.search" {
                 self.rag_search(&args)
+            } else if name == "knowledge.search" {
+                self.knowledge_search(&args)
             } else if name == "knowledge.get" {
                 // Fetch a knowledge doc; contained to project unless it's a
                 // system-knowledge path already inside the knowledge index.
@@ -4828,6 +4876,52 @@ impl AppModel {
         }
     }
 
+    /// Sources to embed for knowledge: per-assistant + playground + opencode + skills + gpt-crawler.
+    fn knowledge_sources(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if let Some(a) = self.assistant() {
+            v.extend(a.knowledge_paths.clone());
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            v.push(format!("{home}/dev/playground/apps"));
+            v.push(format!("{home}/dev/playground/apps2"));
+            v.push(format!("{home}/dev/playground/3JS"));
+            v.push(format!("{home}/dev/playground/scripts"));
+            v.push(format!("{home}/dev/playground/apps/3dApps"));
+            v.push(format!("{home}/.opencode/plan"));
+            v.push(format!("{home}/.claude/skills"));
+            v.push(format!("{home}/Applications/gpt-crawler-main"));
+        }
+        v
+    }
+
+    /// `knowledge.search`: search the system-knowledge index, fall back to project rag.
+    fn knowledge_search(&self, args: &serde_json::Value) -> String {
+        let query = args.get("query").and_then(serde_json::Value::as_str).unwrap_or("");
+        if query.is_empty() { return "error: query is required".into(); }
+        let k = args.get("top_k").and_then(serde_json::Value::as_u64).unwrap_or(4).clamp(1, 10) as usize;
+        let vector = match rag::embed_blocking(&self.embedding_endpoint(), &self.embedding_model(), query) {
+            Ok(v) => v,
+            Err(why) => return format!("error: embedding failed ({why})"),
+        };
+        let mut out = String::new();
+        // knowledge base first
+        if let Some(index) = &self.knowledge {
+            for (score, slot) in rag::search_with(index, &vector, query, k) {
+                let c = &index.chunks[slot];
+                out.push_str(&format!("[kb] {}:{}-{} ({score:.2})\n{}\n\n", c.path, c.start_line, c.end_line, c.text.chars().take(600).collect::<String>()));
+            }
+        }
+        // then project rag
+        if out.is_empty() && let Some(index) = &self.rag {
+            for (score, slot) in rag::search_with(index, &vector, query, k) {
+                let c = &index.chunks[slot];
+                out.push_str(&format!("[project] {}:{}-{} ({score:.2})\n{}\n\n", c.path, c.start_line, c.end_line, c.text.chars().take(600).collect::<String>()));
+            }
+        }
+        if out.is_empty() { "no matches".into() } else { out }
+    }
+
     /// Re-select the project root (e.g. single-instance relaunch on a directory).
     fn set_project(&mut self, root: std::path::PathBuf) {
         let root = root.canonicalize().unwrap_or(root);
@@ -5621,6 +5715,13 @@ impl AppModel {
                         .on_press(Message::OpenPermissions)
                         .into(),
                 ),
+                self.settings_row(
+                    "Knowledge",
+                    Some("Collect playground + opencode + skills + per-agent knowledge; build embeddings"),
+                    widget::button::standard("Build knowledge")
+                        .on_press(Message::BuildKnowledge)
+                        .into(),
+                ),
             ],
         );
 
@@ -6081,4 +6182,15 @@ fn is_attachable(path: &Path) -> bool {
         .map(|meta| meta.is_file() && meta.len() <= 1_048_576)
         .unwrap_or(false)
         && std::fs::read_to_string(path).is_ok()
+}
+
+fn knowledge_dir() -> std::path::PathBuf {
+    dirs::data_dir()
+        .map(|d| d.join("cossi").join("knowledge"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".cossi-knowledge"))
+}
+
+fn merge_rag(mut a: rag::RagIndex, b: rag::RagIndex) -> rag::RagIndex {
+    a.chunks.extend(b.chunks);
+    a
 }
