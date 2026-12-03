@@ -8,6 +8,7 @@ mod i18n;
 mod jobs;
 mod notify;
 mod ollama;
+mod permissions;
 mod rag;
 mod tab;
 mod stt;

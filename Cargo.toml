@@ -17,6 +17,7 @@ i18n-embed = { version = "0.16", features = [
     "desktop-requester",
 ] }
 i18n-embed-fl = "0.10"
+globset = "0.4"
 ignore = "0.4"
 image = "0.25"
 notify = "8.2"

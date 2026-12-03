@@ -4,9 +4,10 @@
 
 use crate::db::{Assistant, Db, project_key};
 use crate::editor::{self, EditorState};
-use crate::config::{self, CloseAction, Config, NotifyPolicy, SYNTAX_THEMES, ThemeChoice};
+use crate::config::{self, CloseAction, Config, LeftView, NotifyPolicy, SYNTAX_THEMES, ThemeChoice};
 use crate::jobs::{JobKind, Jobs};
 use crate::notify;
+use crate::permissions::{self, Policy as PermPolicy};
 use crate::rag;
 use crate::ollama::{self, ChatMessage, ChatRequest, RemoteModel, RunningModel, ToolCall};
 use crate::tab::{self, Tab};
@@ -20,7 +21,7 @@ use cosmic::cosmic_config::CosmicConfigEntry;
 use cosmic::iced::{Alignment, Length, Subscription, window};
 use cosmic::prelude::*;
 use cosmic::widget::{self, Toast, about::About, icon, toaster};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -28,6 +29,8 @@ use tokio::sync::mpsc;
 const APP_ICON: &[u8] =
     include_bytes!("../resources/icons/hicolor/scalable/apps/dev.nicky.CossI.svg");
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+const COMPOSER_ID: &str = "cossi-composer";
+const CHAT_SCROLL_ID: &str = "cossi-chat-scroll";
 
 pub struct AppModel {
     core: cosmic::Core,
@@ -41,7 +44,8 @@ pub struct AppModel {
     left_open: bool,
     right_open: bool,
     left_width: f32,
-    right_width: f32,
+    editor_width: f32,
+    left_view: LeftView,
     project: Option<PathBuf>,
     tree: Option<Tree>,
     git: HashMap<PathBuf, String>,
@@ -91,6 +95,17 @@ pub struct AppModel {
     tts_busy: bool,
     recording: bool,
     recorder: Option<stt::Recorder>,
+    editor_hovered: bool,
+    last_file_click: Option<(PathBuf, Instant)>,
+    pending_file_click: Option<(PathBuf, u64)>,
+    file_click_seq: u64,
+    chat_follow: bool,
+    chat_snapped: bool,
+    permissions: permissions::Permissions,
+    policy_store: permissions::Store,
+    permissions_error: Option<String>,
+    read_allow: HashMap<String, HashSet<PathBuf>>,
+    attached_allow: HashSet<PathBuf>,
     selftest: bool,
 }
 
@@ -138,6 +153,7 @@ enum ExplorerDialog {
 enum Approval {
     Write(tools::WritePlan),
     Action(tools::ActionPlan),
+    Read(tools::ReadPlan),
 }
 
 enum EditorDialog {
@@ -164,9 +180,14 @@ struct TabsFile {
 #[derive(Debug, Clone)]
 pub enum Message {
     ToggleExplorer,
+    SetLeftView(LeftView),
     ToggleChat,
     OpenSettings,
     OpenAbout,
+    OpenPermissions,
+    EditPermissions(bool),
+    ReloadPermissions,
+    ResetPermissions,
     CloseContext,
     SetTheme(usize),
     SetUiScale(f32),
@@ -183,6 +204,8 @@ pub enum Message {
     WindowFocus(bool),
     ToggleDir(PathBuf),
     OpenFile(PathBuf),
+    FileClicked(PathBuf),
+    FileClickSettled(PathBuf, u64),
     ReloadProject,
     SelectAll,
     CloseTab,
@@ -212,6 +235,8 @@ pub enum Message {
     SendChat,
     ChatReady(mpsc::Sender<ChatRequest>),
     ChatDelta(String),
+    ChatScrolled(f32),
+    JumpToLatest,
     ChatToolCalls(Vec<ToolCall>),
     ToggleTools,
     ApprovePending,
@@ -219,6 +244,8 @@ pub enum Message {
     EditorKey(cosmic::iced::keyboard::Event),
     EditorWheel(i32),
     EditorClick(usize),
+    EditorEnter,
+    EditorLeave,
     EditorHover(usize, f32),
     FocusEditor,
     FocusComposer,
@@ -292,7 +319,6 @@ pub enum Message {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Left,
-    Right,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,8 +326,10 @@ pub enum MenuAction {
     Save,
     SelectAll,
     CloseTab,
-    ToggleExplorer,
+    Files,
+    EditorPane,
     ToggleChat,
+    Permissions,
     ThemeSystem,
     ThemeDark,
     ThemeLight,
@@ -320,8 +348,10 @@ impl MenuAction {
             Self::Save => Message::SaveDoc,
             Self::SelectAll => Message::SelectAll,
             Self::CloseTab => Message::CloseTab,
-            Self::ToggleExplorer => Message::ToggleExplorer,
+            Self::Files => Message::SetLeftView(LeftView::Files),
+            Self::EditorPane => Message::SetLeftView(LeftView::Editor),
             Self::ToggleChat => Message::ToggleChat,
+            Self::Permissions => Message::OpenPermissions,
             Self::ThemeSystem => Message::SetTheme(0),
             Self::ThemeDark => Message::SetTheme(1),
             Self::ThemeLight => Message::SetTheme(2),
@@ -354,6 +384,7 @@ pub enum ContextPage {
     #[default]
     Settings,
     About,
+    Permissions,
 }
 
 impl cosmic::Application for AppModel {
@@ -404,12 +435,21 @@ impl cosmic::Application for AppModel {
         let left_open = config.left_open;
         let right_open = config.right_open;
         let left_width = config.left_width;
-        let right_width = config.right_width;
+        let editor_width = config.editor_width;
+        let left_view = config.left_view;
         let chat_lane = config.chat_lane.min(2);
         let chat_model = if config.chat_model.is_empty() {
             None
         } else {
             Some(config.chat_model.clone())
+        };
+
+        let policy_store = permissions::Store::load(project.as_deref());
+        let permissions_error = policy_store.error.clone();
+        let permissions = if permissions_error.is_some() {
+            permissions::Permissions::safe_defaults()
+        } else {
+            policy_store.effective(None)
         };
 
         let app = Self {
@@ -424,7 +464,8 @@ impl cosmic::Application for AppModel {
             left_open,
             right_open,
             left_width,
-            right_width,
+            editor_width,
+            left_view,
             project: project.clone(),
             tree,
             git: HashMap::new(),
@@ -474,6 +515,17 @@ impl cosmic::Application for AppModel {
             tts_busy: false,
             recording: false,
             recorder: None,
+            editor_hovered: false,
+            last_file_click: None,
+            pending_file_click: None,
+            file_click_seq: 0,
+            chat_follow: true,
+            chat_snapped: false,
+            permissions,
+            policy_store,
+            permissions_error,
+            read_allow: HashMap::new(),
+            attached_allow: HashSet::new(),
             selftest: std::env::var("COSSI_SELFTEST").is_ok(),
         };
 
@@ -565,6 +617,13 @@ impl cosmic::Application for AppModel {
                     .spacing(10)
                     .push(widget::text::title3("Settings").size(self.fs(20.0)))
                     .push(widget::scrollable(self.settings_view())),
+                Message::CloseContext,
+            ),
+            ContextPage::Permissions => context_drawer::context_drawer(
+                widget::column::with_capacity(2)
+                    .spacing(10)
+                    .push(widget::text::title3("Permissions").size(self.fs(20.0)))
+                    .push(widget::scrollable(self.permissions_view())),
                 Message::CloseContext,
             ),
         })
@@ -800,6 +859,40 @@ impl cosmic::Application for AppModel {
                         )
                         .into()
                 }
+                Approval::Read(plan) => {
+                    let body = if plan.reason.is_empty() {
+                        "The model wants to read this file. Nothing is returned until you allow it."
+                            .to_string()
+                    } else {
+                        plan.reason.clone()
+                    };
+                    let lines = match plan.end {
+                        Some(end) => format!("{}-{end}", plan.start),
+                        None => plan.start.to_string(),
+                    };
+                    let detail = format!("{}\nlines {lines}\nmatched rule: ask", plan.relative);
+
+                    widget::dialog()
+                        .title("Allow reading this file?")
+                        .body(body)
+                        .control(
+                            widget::scrollable(
+                                widget::text(detail)
+                                    .font(cosmic::font::mono())
+                                    .size(self.fs(12.0)),
+                            )
+                            .height(Length::Fixed(100.0)),
+                        )
+                        .primary_action(
+                            widget::button::suggested("Allow for this session")
+                                .on_press(Message::ApprovePending),
+                        )
+                        .secondary_action(
+                            widget::button::destructive("Deny")
+                                .on_press(Message::DenyPending),
+                        )
+                        .into()
+                }
             });
         }
 
@@ -877,24 +970,50 @@ impl cosmic::Application for AppModel {
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
-        let mut body = widget::row::with_capacity(5)
-            .push(self.explorer_pane())
-            .width(Length::Fill)
-            .height(Length::Fill);
+        // Keep every slot present so stateful widgets (especially the chat
+        // text input) are not shifted when panels collapse or attachments
+        // appear. Iced reuses widget-tree state by child position.
+        let left: Element<'_, Message> = if self.left_open {
+            match self.left_view {
+                LeftView::Files => self.explorer_pane(),
+                LeftView::Editor => self.editor_pane(),
+            }
+        } else {
+            widget::container(widget::space::horizontal())
+                .width(Length::Fixed(0.0))
+                .into()
+        };
 
-        if self.left_open {
-            body = body.push(resize_handle(Side::Left, self.is_dark()));
-        }
+        let handle: Element<'_, Message> = if self.left_open && self.right_open {
+            resize_handle(Side::Left, self.is_dark())
+        } else {
+            widget::container(widget::space::horizontal())
+                .width(Length::Fixed(0.0))
+                .into()
+        };
 
-        body = body.push(self.center_pane());
+        let chat_width = if self.right_open {
+            Length::Fill
+        } else {
+            Length::Fixed(0.0)
+        };
+        let strip_width = if self.right_open {
+            Length::Fixed(0.0)
+        } else {
+            Length::Fixed(44.0)
+        };
 
-        if self.right_open {
-            body = body.push(resize_handle(Side::Right, self.is_dark()));
-        }
+        let body = widget::row::with_capacity(5)
+            .push(self.left_rail())
+            .push(left)
+            .push(handle)
+            .push(widget::container(self.chat_pane()).width(chat_width))
+            .push(widget::container(self.chat_strip()).width(strip_width));
 
-        body = body.push(self.chat_pane());
-
-        widget::toaster(&self.toasts, body)
+        widget::toaster(
+            &self.toasts,
+            body.width(Length::Fill).height(Length::Fill),
+        )
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
@@ -938,6 +1057,19 @@ impl cosmic::Application for AppModel {
             Some(Approval::Action(plan)) => {
                 tools::audit_action(&plan, false, "denied");
                 return self.finish_tool("action denied by the user".to_string());
+            }
+            Some(Approval::Read(plan)) => {
+                let key = self.assistant_key();
+                tools::audit_read(
+                    &key,
+                    &plan.relative,
+                    plan.start,
+                    plan.end,
+                    "ask",
+                    "denied",
+                    &plan.reason,
+                );
+                return self.finish_tool("read denied by the user".to_string());
             }
             None => {}
         }
@@ -986,6 +1118,17 @@ impl cosmic::Application for AppModel {
                 Task::none()
             }
 
+            Message::SetLeftView(view) => {
+                self.left_view = view;
+                self.left_open = true;
+                let open = self.left_open;
+                self.persist(move |config| {
+                    config.left_view = view;
+                    config.left_open = open;
+                });
+                Task::none()
+            }
+
             Message::ToggleChat => {
                 self.right_open = !self.right_open;
                 let open = self.right_open;
@@ -994,9 +1137,57 @@ impl cosmic::Application for AppModel {
             }
 
             Message::OpenSettings => {
+                self.blur_editor();
                 self.context_page = ContextPage::Settings;
                 self.set_show_context(true);
                 self.update(Message::FetchRuntime)
+            }
+
+            Message::OpenPermissions => {
+                self.blur_editor();
+                self.reload_permissions();
+                self.context_page = ContextPage::Permissions;
+                self.set_show_context(true);
+                Task::none()
+            }
+
+            Message::EditPermissions(project_scope) => {
+                let path = if project_scope {
+                    self.policy_store.project_path.clone()
+                } else {
+                    Some(self.policy_store.global_path.clone())
+                };
+                let Some(path) = path else {
+                    return self.toast("Open a project first");
+                };
+                if !path.is_file()
+                    && let Err(why) = permissions::write_default(&path, project_scope)
+                {
+                    return self.toast(format!("Cannot create permissions file: {why}"));
+                }
+                self.set_show_context(false);
+                self.editor_state.focused = true;
+                cosmic::widget::text_input::notify_focus_change();
+                self.update(Message::OpenFile(path))
+            }
+
+            Message::ReloadPermissions => {
+                self.reload_permissions();
+                if let Some(error) = &self.permissions_error {
+                    self.toast(format!("Permissions error: {error}"))
+                } else {
+                    self.toast("Permissions reloaded")
+                }
+            }
+
+            Message::ResetPermissions => {
+                match permissions::write_default(&self.policy_store.global_path, false) {
+                    Ok(()) => {
+                        self.reload_permissions();
+                        self.toast("Global permissions reset to safe defaults")
+                    }
+                    Err(why) => self.toast(format!("Reset failed: {why}")),
+                }
             }
 
             Message::OpenAbout => {
@@ -1114,6 +1305,16 @@ impl cosmic::Application for AppModel {
             }
 
             Message::OpenFile(path) => {
+                self.left_view = LeftView::Editor;
+                self.left_open = true;
+                self.editor_state.focused = true;
+                cosmic::widget::text_input::notify_focus_change();
+                let (view, open) = (self.left_view, self.left_open);
+                self.persist(move |config| {
+                    config.left_view = view;
+                    config.left_open = open;
+                });
+
                 if let Some(index) = self.tabs.iter().position(|tab| tab.path() == path) {
                     self.active = Some(index);
                     if let Some(tree) = &mut self.tree {
@@ -1135,6 +1336,73 @@ impl cosmic::Application for AppModel {
                     }
                     Err(why) => self.toast(format!("Cannot open file: {why}")),
                 }
+            }
+
+            Message::FileClicked(path) => {
+                if let Some(tree) = &mut self.tree {
+                    tree.select(path.clone());
+                }
+                let now = Instant::now();
+                let is_double = self.last_file_click.as_ref().is_some_and(|(last, at)| {
+                    last == &path && now.duration_since(*at) <= Duration::from_millis(400)
+                });
+                self.last_file_click = Some((path.clone(), now));
+
+                if is_double {
+                    self.pending_file_click = None;
+                    self.file_click_seq += 1;
+                    return self.update(Message::OpenFile(path));
+                }
+
+                self.file_click_seq += 1;
+                let seq = self.file_click_seq;
+                self.pending_file_click = Some((path.clone(), seq));
+                let pending = path.clone();
+                Task::perform(
+                    tokio::time::sleep(Duration::from_millis(450)),
+                    move |_| Message::FileClickSettled(pending, seq),
+                )
+                .map(cosmic::Action::App)
+            }
+
+            Message::FileClickSettled(path, seq) => {
+                if self.pending_file_click.as_ref() != Some(&(path.clone(), seq)) {
+                    return Task::none();
+                }
+                self.pending_file_click = None;
+                if !is_attachable(&path) {
+                    return self.toast("Not attaching a binary or oversized file");
+                }
+                let root = self.project.clone().unwrap_or_default();
+                let relative = path
+                    .strip_prefix(&root)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string()
+                    .replace('\\', "/");
+
+                if !self.attached.contains(&path) {
+                    if !self.composer.is_empty()
+                        && !self.composer.chars().last().is_some_and(char::is_whitespace)
+                    {
+                        self.composer.push(' ');
+                    }
+                    self.composer.push('@');
+                    self.composer.push_str(&relative);
+                    self.composer.push(' ');
+                    self.attached.push(path.clone());
+                    self.attached_allow.insert(path);
+                }
+
+                self.editor_state.focused = false;
+                if !self.right_open {
+                    self.right_open = true;
+                    self.persist(|config| config.right_open = true);
+                }
+                let focus: Task<cosmic::Action<Message>> =
+                    cosmic::widget::text_input::focus(cosmic::iced::widget::Id::new(COMPOSER_ID))
+                        .map(cosmic::Action::App);
+                focus
             }
 
             Message::ReloadProject => self.reload_project(),
@@ -1293,6 +1561,7 @@ impl cosmic::Application for AppModel {
             }
 
             Message::NewAssistant => {
+                self.blur_editor();
                 self.editing_assistant = Some(Assistant {
                     id: format!("assistant-{}", self.assistants.len() + 1),
                     name: "New assistant".into(),
@@ -1311,6 +1580,7 @@ impl cosmic::Application for AppModel {
             }
 
             Message::EditAssistant(id) => {
+                self.blur_editor();
                 self.editing_assistant = self
                     .assistants
                     .iter()
@@ -1358,6 +1628,7 @@ impl cosmic::Application for AppModel {
                             config.voice_name = assistant.kokoro_voice.clone();
                         });
                     }
+                    self.reload_permissions();
                     self.toast(format!("Assistant: {}", assistant.name))
                 } else {
                     Task::none()
@@ -1469,6 +1740,7 @@ impl cosmic::Application for AppModel {
             }
 
             Message::OpenNewFile => {
+                self.blur_editor();
                 self.explorer_dialog = Some(ExplorerDialog::NewFile {
                     name: String::new(),
                 });
@@ -1476,6 +1748,7 @@ impl cosmic::Application for AppModel {
             }
 
             Message::OpenNewFolder => {
+                self.blur_editor();
                 self.explorer_dialog = Some(ExplorerDialog::NewFolder {
                     name: String::new(),
                 });
@@ -1483,6 +1756,7 @@ impl cosmic::Application for AppModel {
             }
 
             Message::OpenRename => {
+                self.blur_editor();
                 let Some(path) = self.tree.as_ref().and_then(|tree| tree.selected.clone()) else {
                     return self.toast("Select a file or folder first");
                 };
@@ -1744,6 +2018,7 @@ impl cosmic::Application for AppModel {
             }
 
             Message::OpenGoToLine => {
+                self.blur_editor();
                 self.editor_dialog = Some(EditorDialog::GoToLine {
                     input: String::new(),
                 });
@@ -1787,7 +2062,7 @@ impl cosmic::Application for AppModel {
             }
 
             Message::EditorWheel(delta) => {
-                if self.editor_state.focused {
+                if self.editor_state.focused && self.editor_hovered {
                     let rows = self.editor_rows();
                     let max = self
                         .active
@@ -1806,8 +2081,20 @@ impl cosmic::Application for AppModel {
                 Task::none()
             }
 
+            Message::EditorEnter => {
+                self.editor_hovered = true;
+                Task::none()
+            }
+
+            Message::EditorLeave => {
+                self.editor_hovered = false;
+                self.editor_state.hover = None;
+                Task::none()
+            }
+
             Message::EditorClick(line) => {
                 self.editor_state.focused = true;
+                cosmic::widget::text_input::notify_focus_change();
                 let width = self.fs(self.config.editor_font_size) * 0.6;
                 let column = match self.editor_state.hover {
                     Some((hover_line, x)) if hover_line == line => {
@@ -1826,6 +2113,8 @@ impl cosmic::Application for AppModel {
 
             Message::FocusEditor => {
                 self.editor_state.focused = true;
+                self.editor_hovered = true;
+                cosmic::widget::text_input::notify_focus_change();
                 Task::none()
             }
 
@@ -1835,6 +2124,7 @@ impl cosmic::Application for AppModel {
             }
 
             Message::OpenFind => {
+                self.blur_editor();
                 self.editor_dialog = Some(EditorDialog::Find {
                     find: String::new(),
                     replace: String::new(),
@@ -1943,7 +2233,23 @@ impl cosmic::Application for AppModel {
                         last.items = cosmic::widget::markdown::parse(&last.content).collect();
                     }
                 }
+                self.snap_chat()
+            }
+
+            Message::ChatScrolled(offset) => {
+                if offset.is_finite() {
+                    if offset >= 0.99 {
+                        self.chat_follow = true;
+                    } else if self.chat_snapped {
+                        self.chat_follow = false;
+                    }
+                }
                 Task::none()
+            }
+
+            Message::JumpToLatest => {
+                self.chat_follow = true;
+                self.snap_chat()
             }
 
             Message::ToggleAutoSpeak(value) => {
@@ -2135,6 +2441,22 @@ impl cosmic::Application for AppModel {
                             .map(cosmic::Action::App);
                         Task::batch([toast, task])
                     }
+                    Some(Approval::Read(plan)) => {
+                        self.approve_read_path(&plan.path);
+                        let key = self.assistant_key();
+                        tools::audit_read(
+                            &key,
+                            &plan.relative,
+                            plan.start,
+                            plan.end,
+                            "ask",
+                            "approved",
+                            &plan.reason,
+                        );
+                        let result = tools::read_plan(&plan)
+                            .unwrap_or_else(|why| format!("error: {why}"));
+                        self.finish_tool(result)
+                    }
                     None => Task::none(),
                 }
             }
@@ -2148,6 +2470,19 @@ impl cosmic::Application for AppModel {
                     Some(Approval::Action(plan)) => {
                         tools::audit_action(&plan, false, "denied");
                         self.finish_tool("action denied by the user".to_string())
+                    }
+                    Some(Approval::Read(plan)) => {
+                        let key = self.assistant_key();
+                        tools::audit_read(
+                            &key,
+                            &plan.relative,
+                            plan.start,
+                            plan.end,
+                            "ask",
+                            "denied",
+                            &plan.reason,
+                        );
+                        self.finish_tool("read denied by the user".to_string())
                     }
                     None => Task::none(),
                 }
@@ -2376,6 +2711,13 @@ impl cosmic::Application for AppModel {
                     });
                 match selection {
                     Some((name, text)) if !text.trim().is_empty() => {
+                        if let Some(path) = self
+                            .active
+                            .and_then(|index| self.tabs.get(index))
+                            .map(|tab| tab.path().to_path_buf())
+                        {
+                            self.attached_allow.insert(path);
+                        }
                         self.attached_selection = Some((name, text));
                         self.toast("Selection attached to the next message")
                     }
@@ -2385,7 +2727,8 @@ impl cosmic::Application for AppModel {
 
             Message::RemoveAttach(index) => {
                 if index < self.attached.len() {
-                    self.attached.remove(index);
+                    let path = self.attached.remove(index);
+                    self.attached_allow.remove(&path);
                 }
                 Task::none()
             }
@@ -2402,8 +2745,10 @@ impl cosmic::Application for AppModel {
                     }
                     self.messages.clear();
                     self.attached.clear();
+                    self.attached_allow.clear();
                     self.attached_selection = None;
                     self.chat_error = None;
+                    self.chat_follow = true;
                     self.toast("New conversation started")
                 } else {
                     Task::none()
@@ -2492,13 +2837,15 @@ impl cosmic::Application for AppModel {
                     tools: definitions,
                 };
 
-                Task::perform(
+                let send = Task::perform(
                     async move {
                         let _ = sender.send(request).await;
                     },
                     |()| Message::Noop,
                 )
-                .map(cosmic::Action::App)
+                .map(cosmic::Action::App);
+                self.chat_follow = true;
+                Task::batch([self.snap_chat(), send])
             }
 
             Message::MicPressed => {
@@ -2545,36 +2892,28 @@ impl cosmic::Application for AppModel {
             }
 
             Message::Resizing(x) => {
-                let Some(side) = self.resizing else {
+                if self.resizing.is_none() {
                     return Task::none();
-                };
-                let min_center = 380.0;
-                match side {
-                    Side::Left => {
-                        let max =
-                            (self.window_width - self.right_width - min_center).max(180.0);
-                        self.left_width = x.clamp(180.0, max.min(620.0));
-                    }
-                    Side::Right => {
-                        let max =
-                            (self.window_width - self.left_width - min_center).max(240.0);
-                        self.right_width =
-                            (self.window_width - x).clamp(240.0, max.min(760.0));
-                    }
+                }
+                let max = (self.window_width - 44.0 - 480.0).max(260.0);
+                let width = x.clamp(260.0, max.min(900.0));
+                match self.left_view {
+                    LeftView::Files => self.left_width = width,
+                    LeftView::Editor => self.editor_width = width,
                 }
                 Task::none()
             }
 
-            Message::ResetWidth(side) => {
-                match side {
-                    Side::Left => self.left_width = 280.0,
-                    Side::Right => self.right_width = 380.0,
+            Message::ResetWidth(_side) => {
+                match self.left_view {
+                    LeftView::Files => self.left_width = 280.0,
+                    LeftView::Editor => self.editor_width = 600.0,
                 }
                 let left = self.left_width;
-                let right = self.right_width;
+                let editor = self.editor_width;
                 self.persist(move |config| {
                     config.left_width = left;
-                    config.right_width = right;
+                    config.editor_width = editor;
                 });
                 Task::none()
             }
@@ -2582,10 +2921,10 @@ impl cosmic::Application for AppModel {
             Message::EndResize => {
                 self.resizing = None;
                 let left = self.left_width;
-                let right = self.right_width;
+                let editor = self.editor_width;
                 self.persist(move |config| {
                     config.left_width = left;
-                    config.right_width = right;
+                    config.editor_width = editor;
                 });
                 Task::none()
             }
@@ -2710,6 +3049,9 @@ impl AppModel {
     }
 
     fn rag_search(&self, args: &serde_json::Value) -> String {
+        if self.permissions.search == permissions::SearchMode::Deny {
+            return "error: the permission policy denies search".into();
+        }
         let Some(index) = &self.rag else {
             return "No project index yet. Tell the owner to run View → Index project.".into();
         };
@@ -2743,11 +3085,18 @@ impl AppModel {
         let mut out = String::new();
         for (score, slot) in hits {
             let chunk = &index.chunks[slot];
-            let snippet: String = chunk.text.chars().take(600).collect();
-            out.push_str(&format!(
-                "{}:{}-{} ({score:.2})\n{}\n\n",
-                chunk.path, chunk.start_line, chunk.end_line, snippet
-            ));
+            if self.permissions.search_allows_content() {
+                let snippet: String = chunk.text.chars().take(600).collect();
+                out.push_str(&format!(
+                    "{}:{}-{} ({score:.2})\n{}\n\n",
+                    chunk.path, chunk.start_line, chunk.end_line, snippet
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{}:{}-{} ({score:.2})\n",
+                    chunk.path, chunk.start_line, chunk.end_line
+                ));
+            }
         }
         out
     }
@@ -2792,6 +3141,90 @@ impl AppModel {
                 );
             }
 
+            if name == "file.read" {
+                let Some(root) = self.project.clone() else {
+                    return self.toast("No project root for tool calls");
+                };
+                let plan = match tools::prepare_read(&root, &args) {
+                    Ok(plan) => plan,
+                    Err(why) => return self.finish_tool(format!("error: {why}")),
+                };
+                let key = self.assistant_key();
+                match self.permissions.read_decision(&plan.relative) {
+                    PermPolicy::Deny => {
+                        tools::audit_read(
+                            &key,
+                            &plan.relative,
+                            plan.start,
+                            plan.end,
+                            "deny",
+                            "policy-deny",
+                            &plan.reason,
+                        );
+                        return self.finish_tool(format!(
+                            "error: the permission policy denies reading {}",
+                            plan.relative
+                        ));
+                    }
+                    PermPolicy::Allow => {
+                        tools::audit_read(
+                            &key,
+                            &plan.relative,
+                            plan.start,
+                            plan.end,
+                            "allow",
+                            "policy-allow",
+                            &plan.reason,
+                        );
+                        let result = tools::read_plan(&plan)
+                            .unwrap_or_else(|why| format!("error: {why}"));
+                        return self.finish_tool(result);
+                    }
+                    PermPolicy::Ask => {
+                        if self.is_read_allowed(&plan.path) {
+                            tools::audit_read(
+                                &key,
+                                &plan.relative,
+                                plan.start,
+                                plan.end,
+                                "ask",
+                                "session-allow",
+                                &plan.reason,
+                            );
+                            let result = tools::read_plan(&plan)
+                                .unwrap_or_else(|why| format!("error: {why}"));
+                            return self.finish_tool(result);
+                        }
+                        self.pending_approval = Some(Approval::Read(plan));
+                        return Task::none();
+                    }
+                }
+            }
+
+            if name == "dir.list" && self.permissions.deny_listing() {
+                return self.finish_tool(
+                    "error: the permission policy denies listing directories".to_string(),
+                );
+            }
+
+            if tools::is_write_tool(&name) && self.permissions.write == PermPolicy::Deny {
+                return self.finish_tool(
+                    "error: the permission policy denies file changes".to_string(),
+                );
+            }
+
+            if tools::is_action_tool(&name) {
+                let denied = match name.as_str() {
+                    "shell.exec" => self.permissions.exec == PermPolicy::Deny,
+                    _ => self.permissions.git == PermPolicy::Deny,
+                };
+                if denied {
+                    return self.finish_tool(
+                        "error: the permission policy denies that command".to_string(),
+                    );
+                }
+            }
+
             if tools::is_write_tool(&name) {
                 let Some(root) = self.project.clone() else {
                     return self.toast("No project root for tool calls");
@@ -2828,7 +3261,20 @@ impl AppModel {
                 let Some(root) = self.project.clone() else {
                     return self.toast("No project root for tool calls");
                 };
-                tools::execute(&root, &name, &args)
+                match name.as_str() {
+                    "search.text" if self.permissions.search == permissions::SearchMode::Deny => {
+                        "error: the permission policy denies search".to_string()
+                    }
+                    "search.text" if !self.permissions.search_allows_content() => {
+                        tools::search_locations(&root, &args)
+                            .unwrap_or_else(|why| format!("error: {why}"))
+                    }
+                    "git.diff" if !self.permissions.read_is_open() => {
+                        tools::git_diff_stat(&root, &args)
+                            .unwrap_or_else(|why| format!("error: {why}"))
+                    }
+                    _ => tools::execute(&root, &name, &args),
+                }
             };
             return self.finish_tool(result);
         }
@@ -2988,8 +3434,9 @@ impl AppModel {
         self.composer = composer;
 
         if !self.attached.contains(&path) {
-            self.attached.push(path);
+            self.attached.push(path.clone());
         }
+        self.attached_allow.insert(path);
         self.mention = None;
     }
 
@@ -3090,18 +3537,29 @@ impl AppModel {
     }
 
     fn save_tab(&mut self, index: usize) -> Result<String, String> {
-        let Some(tab) = self.tabs.get_mut(index) else {
+        let Some(path) = self.tabs.get(index).map(|tab| tab.path().to_path_buf()) else {
             return Err("no such tab".into());
         };
-        let Some(doc) = tab.doc_mut() else {
-            return Ok(String::new());
+        let result = {
+            let Some(tab) = self.tabs.get_mut(index) else {
+                return Err("no such tab".into());
+            };
+            let Some(doc) = tab.doc_mut() else {
+                return Ok(String::new());
+            };
+            let name = doc
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            tab::save(doc)
+                .map(|()| name)
+                .map_err(|why| why.to_string())
         };
-        let name = doc
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default();
-        tab::save(doc).map(|()| name).map_err(|why| why.to_string())
+        if result.is_ok() && self.is_policy_path(&path) {
+            self.reload_permissions();
+        }
+        result
     }
 
     fn save_active(&mut self) -> Task<cosmic::Action<Message>> {
@@ -3252,7 +3710,8 @@ impl AppModel {
                 MenuEntry::Action("Go to line", MenuAction::GoToLine),
             ],
             MenuId::View => vec![
-                MenuEntry::Action("Explorer", MenuAction::ToggleExplorer),
+                MenuEntry::Action("Files", MenuAction::Files),
+                MenuEntry::Action("Editor", MenuAction::EditorPane),
                 MenuEntry::Action("Chat", MenuAction::ToggleChat),
                 MenuEntry::Divider,
                 MenuEntry::Action("System theme", MenuAction::ThemeSystem),
@@ -3260,6 +3719,7 @@ impl AppModel {
                 MenuEntry::Action("Light theme", MenuAction::ThemeLight),
                 MenuEntry::Divider,
                 MenuEntry::Action("Settings", MenuAction::Settings),
+                MenuEntry::Action("Permissions", MenuAction::Permissions),
                 MenuEntry::Divider,
                 MenuEntry::Action("Index project", MenuAction::IndexProject),
             ],
@@ -3298,36 +3758,81 @@ impl AppModel {
             .into()
     }
 
-    fn explorer_pane(&self) -> Element<'_, Message> {
-        if !self.left_open {
-            return widget::container(
-                widget::column::with_capacity(2)
-                    .spacing(6)
-                    .align_x(Alignment::Center)
-                    .padding(6)
-                    .push(
-                        widget::button::icon(icon::from_name("folder-symbolic"))
-                            .on_press(Message::ToggleExplorer)
-                            .tooltip("Show explorer"),
-                    )
-                    .push(
-                        widget::button::icon(icon::from_name("view-refresh-symbolic"))
-                            .on_press(Message::ReloadProject)
-                            .tooltip("Reload project"),
-                    ),
-            )
-            .class(cosmic::style::Container::Primary)
-            .width(Length::Fixed(44.0))
-            .height(Length::Fill)
-            .into();
-        }
+    fn left_rail(&self) -> Element<'_, Message> {
+        let files_active = self.left_open && self.left_view == LeftView::Files;
+        let editor_active = self.left_open && self.left_view == LeftView::Editor;
+        let files_message = if files_active {
+            Message::ToggleExplorer
+        } else {
+            Message::SetLeftView(LeftView::Files)
+        };
+        let editor_message = if editor_active {
+            Message::ToggleExplorer
+        } else {
+            Message::SetLeftView(LeftView::Editor)
+        };
 
+        widget::container(
+            widget::column::with_capacity(3)
+                .spacing(6)
+                .padding([8, 4])
+                .align_x(Alignment::Center)
+                .push(
+                    widget::button::icon(icon::from_name("folder-symbolic"))
+                        .on_press(files_message)
+                        .tooltip("Files")
+                        .class(if files_active {
+                            cosmic::style::Button::Suggested
+                        } else {
+                            cosmic::style::Button::Text
+                        }),
+                )
+                .push(
+                    widget::button::icon(icon::from_name("document-edit-symbolic"))
+                        .on_press(editor_message)
+                        .tooltip("Editor")
+                        .class(if editor_active {
+                            cosmic::style::Button::Suggested
+                        } else {
+                            cosmic::style::Button::Text
+                        }),
+                ),
+        )
+        .class(cosmic::style::Container::Secondary)
+        .width(Length::Fixed(44.0))
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn left_view_width(&self) -> f32 {
+        match self.left_view {
+            LeftView::Files => self.left_width,
+            LeftView::Editor => self.editor_width,
+        }
+    }
+
+    fn left_pane_width(&self) -> Length {
+        if self.right_open {
+            Length::Fixed(self.left_view_width())
+        } else {
+            Length::Fill
+        }
+    }
+
+    fn editor_pane(&self) -> Element<'_, Message> {
+        widget::container(self.center_pane())
+            .width(self.left_pane_width())
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn explorer_pane(&self) -> Element<'_, Message> {
         let mut column = widget::column::with_capacity(4).spacing(6).padding(10);
 
         column = column.push(
             widget::row::with_capacity(3)
                 .align_y(Alignment::Center)
-                .push(widget::text::heading("Explorer").size(self.fs(16.0)))
+                .push(widget::text::heading("Files").size(self.fs(16.0)))
                 .push(widget::space::horizontal())
                 .push(
                     widget::button::icon(icon::from_name("document-new-symbolic"))
@@ -3384,7 +3889,7 @@ impl AppModel {
 
         widget::container(column)
             .class(cosmic::style::Container::Primary)
-            .width(Length::Fixed(self.left_width))
+            .width(self.left_pane_width())
             .height(Length::Fill)
             .into()
     }
@@ -3427,6 +3932,8 @@ impl AppModel {
                     ),
                     widget::mouse_area(view)
                         .on_press(Message::FocusEditor)
+                        .on_enter(Message::EditorEnter)
+                        .on_exit(Message::EditorLeave)
                         .into(),
                 )
             }
@@ -3581,7 +4088,7 @@ impl AppModel {
             .max_width(680.0)
             .push(widget::text::title1("CossI").size(self.fs(30.0)))
             .push(widget::text::body(
-                "A workbench for coding with local models. Explorer on the left, editor in the middle, chat on the right.",
+                "A workbench for coding with local models. Files and the editor live on the left; chat is in the centre.",
             )
             .size(self.fs(14.0)))
             .push(widget::divider::horizontal::light())
@@ -3610,24 +4117,24 @@ impl AppModel {
             .into()
     }
 
-    fn chat_pane(&self) -> Element<'_, Message> {
-        if !self.right_open {
-            return widget::container(
-                widget::column::with_capacity(1)
-                    .padding(6)
-                    .align_x(Alignment::Center)
-                    .push(
-                        widget::button::icon(icon::from_name("chat-symbolic"))
-                            .on_press(Message::ToggleChat)
-                            .tooltip("Show chat"),
-                    ),
-            )
-            .class(cosmic::style::Container::Secondary)
-            .width(Length::Fixed(44.0))
-            .height(Length::Fill)
-            .into();
-        }
+    fn chat_strip(&self) -> Element<'_, Message> {
+        widget::container(
+            widget::column::with_capacity(1)
+                .padding(6)
+                .align_x(Alignment::Center)
+                .push(
+                    widget::button::icon(icon::from_name("chat-symbolic"))
+                        .on_press(Message::ToggleChat)
+                        .tooltip("Show chat"),
+                ),
+        )
+        .class(cosmic::style::Container::Secondary)
+        .width(Length::Fixed(44.0))
+        .height(Length::Fill)
+        .into()
+    }
 
+    fn chat_pane(&self) -> Element<'_, Message> {
         let choices = self.model_choices();
         let model_names: Vec<String> = choices.iter().map(|choice| choice.label.clone()).collect();
         let model_index = choices
@@ -3751,7 +4258,7 @@ impl AppModel {
             .spacing(6)
             .padding(10);
 
-        if !self.attached.is_empty() || self.attached_selection.is_some() {
+        {
             let mut chips: Vec<Element<Message>> =
                 Vec::with_capacity(self.attached.len() + 2);
 
@@ -3808,10 +4315,10 @@ impl AppModel {
         }
 
         let suggestions = self.mention_suggestions();
-        if self.mention.is_some() && !suggestions.is_empty() {
-            let mut panel = widget::column::with_capacity(suggestions.len())
-                .spacing(1)
-                .padding(4);
+        let show_suggestions = self.mention.is_some() && !suggestions.is_empty();
+        let mut panel = widget::column::with_capacity(suggestions.len()).spacing(1);
+        if show_suggestions {
+            panel = panel.padding(4);
             let root = self.project.clone().unwrap_or_default();
 
             for (index, path) in suggestions.iter().enumerate() {
@@ -3831,29 +4338,28 @@ impl AppModel {
                         .on_press(Message::PickMention(index)),
                 );
             }
-
-            composer = composer.push(
-                widget::container(panel)
-                    .class(cosmic::style::Container::Card)
-                    .width(Length::Fill),
-            );
         }
 
         composer = composer.push(
-            widget::mouse_area(
-                widget::text_input("Message CossI…  (@ to attach a file)", &self.composer)
-                    .on_input(Message::ComposerChanged)
-                    .on_submit(|_| {
-                        if self.mention.is_some() {
-                            Message::MentionAccept
-                        } else {
-                            Message::SendChat
-                        }
-                    })
-                    .size(self.fs(14.0))
-                    .width(Length::Fill),
-            )
-            .on_press(Message::FocusComposer),
+            widget::container(panel)
+                .class(cosmic::style::Container::Card)
+                .width(Length::Fill),
+        );
+
+        composer = composer.push(
+            widget::text_input("Message CossI…  (@ to attach a file)", &self.composer)
+                .id(cosmic::iced::widget::Id::new(COMPOSER_ID))
+                .on_input(Message::ComposerChanged)
+                .on_focus(Message::FocusComposer)
+                .on_submit(|_| {
+                    if self.mention.is_some() {
+                        Message::MentionAccept
+                    } else {
+                        Message::SendChat
+                    }
+                })
+                .size(self.fs(14.0))
+                .width(Length::Fill),
         );
 
         composer = composer.push(
@@ -3891,26 +4397,103 @@ impl AppModel {
                 .push(widget::button::suggested("Send").on_press(Message::SendChat)),
         );
 
+        let mut transcript = widget::column::with_capacity(2)
+            .spacing(4)
+            .push(
+                widget::scrollable(list)
+                    .id(cosmic::iced::widget::Id::new(CHAT_SCROLL_ID))
+                    .on_scroll(|viewport| Message::ChatScrolled(viewport.relative_offset().y))
+                    .height(Length::Fill),
+            );
+        if !self.chat_follow {
+            transcript = transcript.push(
+                widget::container(
+                    widget::button::standard("Jump to latest ↓")
+                        .on_press(Message::JumpToLatest),
+                )
+                .padding([0, 0, 6, 0])
+                .align_x(Alignment::Center)
+                .width(Length::Fill),
+            );
+        }
+
         widget::container(
-            widget::column::with_capacity(8)
+            widget::column::with_capacity(9)
                 .spacing(6)
                 .padding(10)
                 .push(header)
                 .push(widget::divider::horizontal::light())
                 .push(pickers)
                 .push(widget::divider::horizontal::light())
-                .push(widget::scrollable(list).height(Length::Fill))
+                .push(transcript)
                 .push(widget::divider::horizontal::light())
                 .push(composer),
         )
-        .class(cosmic::style::Container::Secondary)
-        .width(Length::Fixed(self.right_width))
+        .class(cosmic::style::Container::Background)
+        .width(Length::Fill)
         .height(Length::Fill)
         .into()
     }
 
     fn model_choices(&self) -> Vec<ollama::ModelChoice> {
         ollama::build_model_choices(&self.lane_models)
+    }
+
+    fn assistant_key(&self) -> String {
+        self.active_assistant
+            .clone()
+            .unwrap_or_else(|| "default".to_string())
+    }
+
+    fn reload_permissions(&mut self) {
+        let store = permissions::Store::load(self.project.as_deref());
+        let assistant = self.active_assistant.clone();
+        if store.error.is_none() {
+            self.permissions = store.effective(assistant.as_deref());
+            self.permissions_error = None;
+        } else {
+            self.permissions_error = store.error.clone();
+        }
+        self.policy_store = store;
+    }
+
+    fn blur_editor(&mut self) {
+        self.editor_state.focused = false;
+        cosmic::widget::text_input::notify_focus_change();
+    }
+
+    fn snap_chat(&mut self) -> Task<cosmic::Action<Message>> {
+        if !self.chat_follow {
+            return Task::none();
+        }
+        self.chat_snapped = true;
+        let task: Task<Message> = cosmic::iced::widget::scrollable::snap_to(
+            cosmic::iced::widget::Id::new(CHAT_SCROLL_ID),
+            cosmic::iced::widget::scrollable::RelativeOffset {
+                x: None,
+                y: Some(1.0),
+            },
+        );
+        task.map(cosmic::Action::App)
+    }
+
+    fn is_policy_path(&self, path: &Path) -> bool {
+        self.policy_store.is_policy_path(path)
+    }
+
+    fn is_read_allowed(&self, path: &Path) -> bool {
+        self.attached_allow.contains(path)
+            || self
+                .read_allow
+                .get(&self.assistant_key())
+                .is_some_and(|allowed| allowed.contains(path))
+    }
+
+    fn approve_read_path(&mut self, path: &Path) {
+        self.read_allow
+            .entry(self.assistant_key())
+            .or_default()
+            .insert(path.to_path_buf());
     }
 
     fn fetch_all_models(&self) -> Task<cosmic::Action<Message>> {
@@ -3946,7 +4529,7 @@ impl AppModel {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "an unknown directory".to_string());
         format!(
-            "You are CossI, a coding assistant inside a native COSMIC desktop app.              The active project root is {project}. Be concise and practical.              When you show code, use fenced blocks with a language tag."
+            "You are CossI, a coding assistant inside a native COSMIC desktop app.              The active project root is {project}. Be concise and practical.              File contents are permission-gated: file.read pauses for the owner to approve it, and search.text or rag.search return locations only. If a read is denied, ask which files the owner wants to share.              When you show code, use fenced blocks with a language tag."
         )
     }
 
@@ -4072,6 +4655,121 @@ impl AppModel {
         }
 
         column.into()
+    }
+
+    fn permissions_view(&self) -> Element<'_, Message> {
+        let assistant = self
+            .assistant()
+            .map(|assistant| assistant.name.clone())
+            .unwrap_or_else(|| "default".to_string());
+
+        let global_path = self.policy_store.global_path.display().to_string();
+        let project_path = self
+            .policy_store
+            .project_path
+            .as_ref()
+            .map(|path| path.display().to_string());
+
+        let mut policy = String::new();
+        policy.push_str(&format!(
+            "read default: {}\n",
+            self.permissions.read.default.label()
+        ));
+        for (glob, decision) in self.permissions.read.globs() {
+            policy.push_str(&format!("{glob}: {}\n", decision.label()));
+        }
+        policy.push_str(&format!("list: {}\n", self.permissions.list.label()));
+        policy.push_str(&format!("search: {}\n", self.permissions.search.label()));
+        policy.push_str(&format!("write: {}\n", self.permissions.write.label()));
+        policy.push_str(&format!("exec: {}\n", self.permissions.exec.label()));
+        policy.push_str(&format!("git: {}", self.permissions.git.label()));
+
+        let mut global_actions = widget::row::with_capacity(2).spacing(6);
+        global_actions = global_actions.push(
+            widget::button::standard("Edit JSON")
+                .on_press(Message::EditPermissions(false)),
+        );
+        global_actions = global_actions.push(
+            widget::button::destructive("Reset global")
+                .on_press(Message::ResetPermissions),
+        );
+
+        let mut project_actions = widget::row::with_capacity(1).spacing(6);
+        if project_path.is_some() {
+            project_actions = project_actions.push(
+                widget::button::standard("Edit JSON")
+                    .on_press(Message::EditPermissions(true)),
+            );
+        }
+
+        let mut rows = Vec::new();
+        let global_note = if self.policy_store.global_exists {
+            global_path
+        } else {
+            format!("{global_path} (missing; safe defaults in effect)")
+        };
+        rows.push(self.settings_row_owned(
+            "Global policy".to_string(),
+            Some(global_note),
+            global_actions.into(),
+        ));
+        let project_note = match project_path {
+            Some(path) if self.policy_store.project_exists => path,
+            Some(path) => format!("{path} (missing; inherits global)"),
+            None => "No project open".to_string(),
+        };
+        rows.push(self.settings_row_owned(
+            "Project override".to_string(),
+            Some(project_note),
+            project_actions.into(),
+        ));
+        rows.push(self.settings_row_owned(
+            format!("Effective for {assistant}"),
+            Some("Reads ask unless a rule allows or denies them".to_string()),
+            widget::button::standard("Reload")
+                .on_press(Message::ReloadPermissions)
+                .into(),
+        ));
+
+        let mut view = widget::column::with_capacity(4)
+            .spacing(12)
+            .push(self.settings_section("Policy files", rows));
+
+        if let Some(error) = &self.permissions_error {
+            view = view.push(
+                widget::container(
+                    widget::column::with_capacity(2)
+                        .spacing(4)
+                        .push(widget::text::heading("Policy error").size(self.fs(14.0)))
+                        .push(widget::text(error).size(self.fs(12.0))),
+                )
+                .class(cosmic::style::Container::Card)
+                .padding(10)
+                .width(Length::Fill),
+            );
+        }
+
+        view = view.push(self.settings_section(
+            "Effective policy",
+            vec![
+                widget::container(
+                    widget::text(policy)
+                        .font(cosmic::font::mono())
+                        .size(self.fs(12.0)),
+                )
+                .padding(8)
+                .class(cosmic::style::Container::Card)
+                .width(Length::Fill)
+                .into(),
+                widget::text::caption(
+                    "Globs: `*` stays inside a folder, `**` crosses folders. The most specific match wins; ties prefer deny, then ask. write/exec/git accept ask or deny.",
+                )
+                .size(self.fs(11.0))
+                .into(),
+            ],
+        ));
+
+        view.into()
     }
 
     fn settings_view(&self) -> Element<'_, Message> {
@@ -4454,6 +5152,17 @@ impl AppModel {
 
         let runtime_section = self.settings_section("Runtime", runtime_rows);
 
+        let permissions_section = self.settings_section(
+            "Permissions",
+            vec![self.settings_row(
+                "Model permissions",
+                Some("Read, write, exec and git rules in JSON"),
+                widget::button::standard("Open")
+                    .on_press(Message::OpenPermissions)
+                    .into(),
+            )],
+        );
+
         let about_section = self.settings_section(
             "About",
             vec![self.settings_row(
@@ -4475,6 +5184,7 @@ impl AppModel {
             .push(voice_section)
             .push(retrieval_section)
             .push(runtime_section)
+            .push(permissions_section)
             .push(about_section)
             .into()
     }
@@ -4518,6 +5228,7 @@ fn key_handler(
             "w" => Some(Message::CloseTab),
             "f" => Some(Message::OpenFind),
             "g" => Some(Message::OpenGoToLine),
+            "p" => Some(Message::OpenPermissions),
             other => {
                 if let Some(digit) = other.chars().next().and_then(|c| c.to_digit(10))
                     && (1..=9).contains(&digit)
@@ -4669,7 +5380,7 @@ fn tree_row<'a>(
     let message = if entry.is_dir {
         Message::ToggleDir(entry.path.clone())
     } else {
-        Message::OpenFile(entry.path.clone())
+        Message::FileClicked(entry.path.clone())
     };
 
     let button = widget::button::custom(row)
@@ -4821,3 +5532,10 @@ fn markdown_element<'a>(
     element.map(Message::OpenLink)
 }
 
+
+fn is_attachable(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.len() <= 1_048_576)
+        .unwrap_or(false)
+        && std::fs::read_to_string(path).is_ok()
+}

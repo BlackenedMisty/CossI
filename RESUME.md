@@ -1,6 +1,6 @@
 # CossI — resume notes
 
-Last commit when this was written: `f5cb625`.
+Last commit when this was written: `31ff8c5`.
 Session ended at the user's request (power). Nothing is half-edited: `cargo build` is clean and the app runs.
 
 **Build is warning-free** (21 rustc warnings and 2 unused-dependency warnings cleaned; `anyhow` and `grep` removed).
@@ -44,15 +44,18 @@ cossi toggle                      # restore a hidden window
 
 ## Done and verified
 
-- Shell: COSMIC window, menubar, collapsible/resizable panes, app text scale, settings, notifications, close-to-background
+- Shell: COSMIC window, menubar, icon rail, resizable left panel, centre chat, app text scale, settings, notifications, close-to-background
 - Explorer: `.gitignore`-aware tree, live watcher, git badges
 - **Editor (custom, `src/editor.rs`)**: real line-number gutter, virtualised rows, token colours, current-line highlight, cursor/selection, typing/Enter/Tab/Backspace/Delete, arrows/Home/End/PgUp/PgDn, Shift-select, Ctrl+Z/Y, wheel scroll, click-to-position
 - Tabs: code + image tabs, dirty state, close protection, restore on launch; `Ctrl+W/Tab/1-9`
 - Go-to-line (`Ctrl+G`), find & replace (`Ctrl+F`), live Ln/Col
-- Chat: per-project history in SQLite, `@` file autocomplete, attach selection, streaming, markdown
+- Chat: per-project history in SQLite, `@` file autocomplete, attach selection, streaming, markdown, auto-scroll that follows tokens and pauses with a `Jump to latest` button when you scroll up
+- Layout: left rail switches Files / Editor; both keep separate widths (`left_width`, `editor_width`). Chat is the dark centre pane and collapses to a 44px strip; the left panel then fills the window.
+- Files: single click selects and, after 450 ms, inserts `@relative/path` + a chip and focuses chat; double click (≤400 ms) opens the tab in the Editor view. Folders still toggle.
 - Models: one combined picker across GPU, CPU and NAS (`model · LANE`); choosing a model switches the lane and persists both. Store prefixes like `nas:5001/models/` are hidden, aliases collapse per lane, embedding models stay out of chat. Refresh reloads all three lanes.
 - Tools: `file.read`, `dir.list`, `search.text`, `git.status`, `git.diff`, `rag.search`, `file.write`, `file.patch`, `shell.exec`, `git.add`, `git.commit`, `git.push` + native tool calls, 5-round cap
-- Approval gates: unified diff modal for writes; exact-argv preview for exec/git; Apply/Run vs Deny; `audit.jsonl` records both
+- Approval gates: unified diff for writes, exact argv for exec/git. Reads are gated by the permission policy: allow, deny, or a session dialog showing path, lines and the model's reason. Every read is audited.
+- Permissions: `~/.config/cossi/permissions.json` + optional `<project>/.cossi/permissions.json`; shared defaults with per-assistant overrides. Most-specific glob wins (ties deny → ask → allow). Default asks every read and denies `.env`, keys, credentials. `search.text`/`rag.search` return locations only; `git.diff` returns stats only while reads are closed. Settings → Permissions has Edit JSON (opens in the Editor tab), Reload and Reset. `Ctrl+P` opens the page.
 - RAG: per-project index, hybrid cosine + keyword, `rag.search`; embeddings on GPU with `num_ctx: 512` (0.03 GB, coexists with chat)
 - Voice TTS: Kokoro via local worker (CPU), speaker/stop, auto-speak, voice + speed, `cossi say`
 - Voice STT: cpal capture → Whisper backend socket, silence gate, in-app mic toggle

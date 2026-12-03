@@ -1378,6 +1378,7 @@ dependencies = [
  "cpal",
  "dirs 6.0.0",
  "futures",
+ "globset",
  "i18n-embed",
  "i18n-embed-fl",
  "ignore",

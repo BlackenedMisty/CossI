@@ -160,6 +160,14 @@ pub fn syntax_theme(name: &str, dark: bool) -> cosmic::iced::highlighter::Theme 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LeftView {
+    #[default]
+    Files,
+    Editor,
+}
+
 #[derive(Debug, Clone, CosmicConfigEntry, PartialEq)]
 #[version = 1]
 pub struct Config {
@@ -177,6 +185,8 @@ pub struct Config {
     pub left_open: bool,
     pub right_open: bool,
     pub left_width: f32,
+    pub editor_width: f32,
+    pub left_view: LeftView,
     pub right_width: f32,
     pub exec_allowlist: Vec<String>,
     pub gpu_endpoint: String,
@@ -208,6 +218,8 @@ impl Default for Config {
             left_open: true,
             right_open: true,
             left_width: 280.0,
+            editor_width: 600.0,
+            left_view: LeftView::Files,
             right_width: 380.0,
             exec_allowlist: vec![
                 "cargo".into(),

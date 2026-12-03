@@ -14,13 +14,14 @@ pub fn definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "file.read",
-                "description": "Read a text file inside the project. Returns numbered lines.",
+                "description": "Read a text file inside the project. Returns numbered lines. The owner is asked to approve the read unless the permission policy allows it.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "Path relative to the project root"},
                         "start": {"type": "integer", "description": "First line (1-based, optional)"},
-                        "end": {"type": "integer", "description": "Last line (inclusive, optional)"}
+                        "end": {"type": "integer", "description": "Last line (inclusive, optional)"},
+                        "reason": {"type": "string", "description": "One line explaining why you need this file"}
                     },
                     "required": ["path"]
                 }
@@ -106,7 +107,7 @@ pub fn definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "git.diff",
-                "description": "Show the current git diff, optionally limited to one path or to staged changes.",
+                "description": "Show the current git diff, optionally limited to one path or staged. While file reads are gated, only file-level stats are returned.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -174,7 +175,7 @@ pub fn definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "rag.search",
-                "description": "Semantic search over the project index. Use it to find relevant code by meaning when you do not know the file name.",
+                "description": "Semantic search over the project index. Returns file locations only while file reads are gated; use file.read to open a hit.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -189,7 +190,7 @@ pub fn definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "search.text",
-                "description": "Search for a case-insensitive text fragment across project files. Returns path:line matches.",
+                "description": "Search for a case-insensitive text fragment across project files. Returns path:line matches; file contents require file.read approval.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -209,6 +210,71 @@ pub struct WritePlan {
     pub new: String,
     pub diff: String,
     pub reason: String,
+}
+
+/// A read the model asked for. Nothing is read until the permission policy
+/// allows it or the owner approves it.
+pub struct ReadPlan {
+    pub path: PathBuf,
+    pub relative: String,
+    pub start: usize,
+    pub end: Option<usize>,
+    pub reason: String,
+}
+
+/// Validate a read without touching the file contents.
+pub fn prepare_read(root: &Path, args: &Value) -> Result<ReadPlan, String> {
+    let relative = args.get("path").and_then(Value::as_str).unwrap_or("");
+    if relative.is_empty() {
+        return Err("path is required".into());
+    }
+    let resolved = resolve(root, relative)?;
+    let meta = std::fs::metadata(&resolved).map_err(|why| why.to_string())?;
+    if meta.is_dir() {
+        return Err(format!("{relative} is a directory"));
+    }
+    if meta.len() > 1_048_576 {
+        return Err("file is larger than 1 MB".into());
+    }
+    let start = args.get("start").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let end = args.get("end").and_then(Value::as_u64).map(|v| v as usize);
+    let reason = args
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let relative = resolved
+        .strip_prefix(&root_canon)
+        .map(|path| path.display().to_string().replace('\\', "/"))
+        .unwrap_or_else(|_| relative.to_string());
+
+    Ok(ReadPlan {
+        path: resolved,
+        relative,
+        start: start.max(1),
+        end,
+        reason,
+    })
+}
+
+pub fn read_plan(plan: &ReadPlan) -> Result<String, String> {
+    let text = std::fs::read_to_string(&plan.path)
+        .map_err(|_| "file is binary or unreadable".to_string())?;
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let first = plan.start.max(1);
+    let last = plan.end.unwrap_or(first + 199).min(total.max(first));
+
+    let mut out = format!("{} ({total} lines)\n", plan.relative);
+    for index in first..=last {
+        if index > total {
+            break;
+        }
+        out.push_str(&format!("{:>5}| {}\n", index, lines[index - 1]));
+    }
+    Ok(out)
 }
 
 pub fn is_write_tool(name: &str) -> bool {
@@ -813,6 +879,42 @@ pub fn audit_action(plan: &ActionPlan, approved: bool, outcome: &str) {
     }
 }
 
+pub fn audit_read(
+    assistant: &str,
+    relative: &str,
+    start: usize,
+    end: Option<usize>,
+    policy: &str,
+    decision: &str,
+    reason: &str,
+) {
+    let Some(dir) = dirs::data_dir().map(|dir| dir.join("cossi")) else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let entry = serde_json::json!({
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "kind": "read",
+        "tool": "file.read",
+        "assistant": assistant,
+        "path": relative,
+        "lines": match end { Some(end) => format!("{start}-{end}"), None => start.to_string() },
+        "policy": policy,
+        "decision": decision,
+        "reason": reason,
+    });
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("audit.jsonl"))
+    {
+        let _ = writeln!(file, "{entry}");
+    }
+}
+
 /// Run a local read-only git command and return stdout.
 fn git_read(root: &Path, args: &[&str]) -> Result<String, String> {
     let output = std::process::Command::new("git")
@@ -1080,6 +1182,15 @@ fn dir_list(root: &Path, args: &Value) -> Result<String, String> {
 }
 
 fn search_text(root: &Path, args: &Value) -> Result<String, String> {
+    search_inner(root, args, true)
+}
+
+/// Search without returning file contents. Used while the read gate is on.
+pub fn search_locations(root: &Path, args: &Value) -> Result<String, String> {
+    search_inner(root, args, false)
+}
+
+fn search_inner(root: &Path, args: &Value, with_text: bool) -> Result<String, String> {
     let query = args
         .get("query")
         .and_then(Value::as_str)
@@ -1125,8 +1236,12 @@ fn search_text(root: &Path, args: &Value) -> Result<String, String> {
             }
             if line.to_lowercase().contains(&query) {
                 hits += 1;
-                let trimmed: String = line.trim().chars().take(200).collect();
-                out.push_str(&format!("{relative}:{}: {trimmed}\n", index + 1));
+                if with_text {
+                    let trimmed: String = line.trim().chars().take(200).collect();
+                    out.push_str(&format!("{relative}:{}: {trimmed}\n", index + 1));
+                } else {
+                    out.push_str(&format!("{relative}:{}\n", index + 1));
+                }
             }
         }
     }
@@ -1141,6 +1256,34 @@ fn git_status(root: &Path) -> Result<String, String> {
     let text = git_read(root, &["status", "--short", "--branch"])?;
     if text.trim().is_empty() {
         return Ok("clean\n".into());
+    }
+    Ok(text)
+}
+
+/// File-level diff only; used while file contents require approval.
+pub fn git_diff_stat(root: &Path, args: &Value) -> Result<String, String> {
+    let staged = args
+        .get("staged")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let mut command = vec!["diff".to_string(), "--stat".to_string()];
+    if staged {
+        command.push("--staged".into());
+    }
+    if let Some(path) = path {
+        command.push("--".into());
+        command.push(validate_rel_path(path)?);
+    }
+    let refs: Vec<&str> = command.iter().map(String::as_str).collect();
+    let text = git_read(root, &refs)?;
+    if text.trim().is_empty() {
+        return Ok("no changes\n".into());
     }
     Ok(text)
 }
@@ -1393,5 +1536,47 @@ mod tests {
             .status()
             .unwrap();
         assert!(check.success(), "remote has no master branch");
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "cossi-read-{tag}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn prepare_read_does_not_leak_content_until_asked() {
+        let root = temp_dir("plan");
+        std::fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let plan = prepare_read(&root, &serde_json::json!({"path": "a.txt", "reason": "test"}))
+            .unwrap();
+        assert_eq!(plan.relative, "a.txt");
+        assert_eq!(plan.reason, "test");
+        let content = read_plan(&plan).unwrap();
+        assert!(content.contains("two"));
+        assert!(content.contains("a.txt (3 lines)"));
+    }
+
+    #[test]
+    fn location_search_hides_the_matching_text() {
+        let root = temp_dir("search");
+        std::fs::write(root.join("a.txt"), "secret needle here\n").unwrap();
+        let out = search_locations(&root, &serde_json::json!({"query": "needle"})).unwrap();
+        assert!(out.contains("a.txt:1"));
+        assert!(!out.contains("secret"));
+    }
+
+    #[test]
+    fn read_is_contained_to_the_project() {
+        let root = temp_dir("contain");
+        assert!(prepare_read(&root, &serde_json::json!({"path": "../etc/passwd"})).is_err());
     }
 }
