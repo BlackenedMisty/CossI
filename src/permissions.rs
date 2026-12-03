@@ -126,9 +126,9 @@ impl<'de> Deserialize<'de> for Rules {
             serde_json::Value::Object(map) => {
                 let mut globs = Vec::with_capacity(map.len());
                 for (glob, policy) in map {
-                    let policy = policy
-                        .as_str()
-                        .ok_or_else(|| D::Error::custom(format!("policy for {glob} must be a string")))?;
+                    let policy = policy.as_str().ok_or_else(|| {
+                        D::Error::custom(format!("policy for {glob} must be a string"))
+                    })?;
                     globs.push((glob, parse_policy(policy).map_err(D::Error::custom)?));
                 }
                 Ok(Self {
@@ -192,8 +192,7 @@ impl PermissionFile {
             .chain(self.assistants.iter().map(|(id, p)| (id.as_str(), p)))
         {
             if let Some(rules) = &permission.read {
-                RuleSet::compile(rules)
-                    .map_err(|why| format!("{owner}: {why}"))?;
+                RuleSet::compile(rules).map_err(|why| format!("{owner}: {why}"))?;
             }
         }
         Ok(())
@@ -330,7 +329,11 @@ impl Permissions {
 
     pub fn read_is_open(&self) -> bool {
         self.read.default == Policy::Allow
-            && self.read.rules.iter().all(|rule| rule.policy == Policy::Allow)
+            && self
+                .read
+                .rules
+                .iter()
+                .all(|rule| rule.policy == Policy::Allow)
     }
 
     pub fn deny_listing(&self) -> bool {
@@ -417,8 +420,7 @@ impl Store {
                         rules.globs.push((glob.to_string(), Policy::Deny));
                     }
                 }
-                RuleSet::compile(&rules)
-                    .unwrap_or_else(|_| Permissions::safe_defaults().read)
+                RuleSet::compile(&rules).unwrap_or_else(|_| Permissions::safe_defaults().read)
             }
             None => Permissions::safe_defaults().read,
         };
@@ -481,7 +483,9 @@ pub fn grant_read_allow(global_path: &Path, relative: &str) -> Result<(), String
         .as_object_mut()
         .ok_or_else(|| "permission must be a JSON object".to_string())?;
 
-    let read = permission.entry("read").or_insert_with(|| serde_json::json!({}));
+    let read = permission
+        .entry("read")
+        .or_insert_with(|| serde_json::json!({}));
     // Normalise a plain-string read policy into glob form before adding a key.
     if let Some(policy) = read.as_str().map(|policy| policy.to_string()) {
         *read = serde_json::json!({ "*": policy });
@@ -535,7 +539,11 @@ pub fn write_default(path: &Path, project: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|why| why.to_string())?;
     }
-    let body = if project { DEFAULT_PROJECT } else { DEFAULT_GLOBAL };
+    let body = if project {
+        DEFAULT_PROJECT
+    } else {
+        DEFAULT_GLOBAL
+    };
     std::fs::write(path, body).map_err(|why| why.to_string())
 }
 
@@ -580,8 +588,10 @@ mod tests {
     fn allows_persisted_allow_for_mutations() {
         // write/exec/git may now be saved as "allow" (approvals persisted);
         // every action is still audited and can be revoked.
-        let file: PermissionFile =
-            serde_json::from_str(r#"{"permission": {"write": "allow", "exec": "allow", "git": "allow"}}"#).unwrap();
+        let file: PermissionFile = serde_json::from_str(
+            r#"{"permission": {"write": "allow", "exec": "allow", "git": "allow"}}"#,
+        )
+        .unwrap();
         assert!(file.validate().is_ok());
         assert_eq!(file.permission.write, Some(Policy::Allow));
         assert_eq!(file.permission.exec, Some(Policy::Allow));
@@ -606,10 +616,8 @@ mod tests {
                 .unwrap(),
             ),
             project: Some(
-                serde_json::from_str(
-                    r#"{"permission": {"read": {"README.md": "allow"}}}"#,
-                )
-                .unwrap(),
+                serde_json::from_str(r#"{"permission": {"read": {"README.md": "allow"}}}"#)
+                    .unwrap(),
             ),
         };
 

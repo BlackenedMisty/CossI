@@ -135,8 +135,7 @@ impl Jobs {
             .collect();
         if finished.len() > KEEP {
             let excess = finished.len() - KEEP;
-            let drop: std::collections::HashSet<u64> =
-                finished.into_iter().take(excess).collect();
+            let drop: std::collections::HashSet<u64> = finished.into_iter().take(excess).collect();
             self.items.retain(|job| !drop.contains(&job.id));
         }
     }

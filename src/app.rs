@@ -2,19 +2,21 @@
 
 //! CossI application shell: explorer, editor, chat dock and settings.
 
+use crate::config::{
+    self, CloseAction, Config, LeftView, NotifyPolicy, SYNTAX_THEMES, ThemeChoice,
+};
 use crate::db::{Assistant, Db, project_key};
 use crate::editor::{self, EditorState};
-use crate::config::{self, CloseAction, Config, LeftView, NotifyPolicy, SYNTAX_THEMES, ThemeChoice};
 use crate::jobs::{JobKind, Jobs};
 use crate::notify;
+use crate::ollama::{self, ChatMessage, ChatRequest, RemoteModel, RunningModel, ToolCall};
 use crate::permissions::{self, Policy as PermPolicy};
 use crate::rag;
-use crate::ollama::{self, ChatMessage, ChatRequest, RemoteModel, RunningModel, ToolCall};
-use crate::tab::{self, Tab};
 use crate::stt;
+use crate::tab::{self, Tab};
 use crate::tools;
-use crate::voice;
 use crate::tree::Tree;
+use crate::voice;
 use crate::watcher::{self, FsWatcher};
 use cosmic::app::context_drawer;
 use cosmic::cosmic_config::CosmicConfigEntry;
@@ -109,6 +111,7 @@ pub struct AppModel {
     file_click_seq: u64,
     chat_follow: bool,
     chat_snapped: bool,
+    mode: crate::skills::AppMode,
     permissions: permissions::Permissions,
     policy_store: permissions::Store,
     permissions_error: Option<String>,
@@ -169,7 +172,9 @@ enum Approval {
 }
 
 enum EditorDialog {
-    GoToLine { input: String },
+    GoToLine {
+        input: String,
+    },
     Find {
         find: String,
         replace: String,
@@ -191,6 +196,8 @@ struct TabsFile {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    SetMode(crate::skills::AppMode),
+    SetProject(std::path::PathBuf),
     ToggleExplorer,
     SetLeftView(LeftView),
     ToggleChat,
@@ -426,18 +433,24 @@ impl cosmic::Application for AppModel {
         let (config, config_error) = config::load_with_errors();
         let cfg_handle = config::handle();
 
+        // Project root precedence: explicit `cossi PATH`, then the directory
+        // you launched from (cwd), then the saved `last_project`. So opening
+        // the app on a directory makes THAT directory the project folder.
         let project = flags
             .path
             .clone()
             .filter(|path| path.is_dir())
+            .or_else(|| std::env::current_dir().ok().filter(|path| path.is_dir()))
             .or_else(|| {
                 let last = PathBuf::from(&config.last_project);
                 last.is_dir().then_some(last)
             })
-            .or_else(|| std::env::current_dir().ok().filter(|path| path.is_dir()));
+            .map(|path| path.canonicalize().unwrap_or(path));
 
         let tree = project.as_ref().map(|root| Tree::load(root.clone()));
-        let watcher = project.as_ref().and_then(|root| watcher::spawn(root.clone()));
+        let watcher = project
+            .as_ref()
+            .and_then(|root| watcher::spawn(root.clone()));
 
         let about = About::default()
             .name("CossI")
@@ -466,6 +479,7 @@ impl cosmic::Application for AppModel {
             policy_store.effective(None)
         };
 
+        let mode = config.mode;
         let app = Self {
             core,
             about,
@@ -537,6 +551,7 @@ impl cosmic::Application for AppModel {
             chat_snapped: false,
             permissions,
             policy_store,
+            mode,
             permissions_error,
             config_error,
             db_error: None,
@@ -589,7 +604,11 @@ impl cosmic::Application for AppModel {
                 db.touch_project(&key);
                 for (role, content) in db.messages(&key) {
                     app.messages.push(DisplayMessage {
-                        role: if role == "user" { Role::User } else { Role::Assistant },
+                        role: if role == "user" {
+                            Role::User
+                        } else {
+                            Role::Assistant
+                        },
                         items: cosmic::widget::markdown::parse(&content).collect(),
                         content,
                     });
@@ -669,8 +688,7 @@ impl cosmic::Application for AppModel {
                             .width(Length::Fixed(260.0)),
                     )
                     .primary_action(
-                        widget::button::suggested("Create")
-                            .on_press(Message::ExplorerConfirm),
+                        widget::button::suggested("Create").on_press(Message::ExplorerConfirm),
                     )
                     .tertiary_action(
                         widget::button::standard("Cancel").on_press(Message::ExplorerCancel),
@@ -687,8 +705,7 @@ impl cosmic::Application for AppModel {
                             .width(Length::Fixed(260.0)),
                     )
                     .primary_action(
-                        widget::button::suggested("Create")
-                            .on_press(Message::ExplorerConfirm),
+                        widget::button::suggested("Create").on_press(Message::ExplorerConfirm),
                     )
                     .tertiary_action(
                         widget::button::standard("Cancel").on_press(Message::ExplorerCancel),
@@ -705,8 +722,7 @@ impl cosmic::Application for AppModel {
                             .width(Length::Fixed(260.0)),
                     )
                     .primary_action(
-                        widget::button::suggested("Rename")
-                            .on_press(Message::ExplorerConfirm),
+                        widget::button::suggested("Rename").on_press(Message::ExplorerConfirm),
                     )
                     .tertiary_action(
                         widget::button::standard("Cancel").on_press(Message::ExplorerCancel),
@@ -719,8 +735,7 @@ impl cosmic::Application for AppModel {
                         path.display()
                     ))
                     .primary_action(
-                        widget::button::destructive("Delete")
-                            .on_press(Message::ExplorerConfirm),
+                        widget::button::destructive("Delete").on_press(Message::ExplorerConfirm),
                     )
                     .tertiary_action(
                         widget::button::standard("Cancel").on_press(Message::ExplorerCancel),
@@ -770,8 +785,7 @@ impl cosmic::Application for AppModel {
                         widget::button::suggested("Go").on_press(Message::DialogGoToSubmit),
                     )
                     .tertiary_action(
-                        widget::button::standard("Cancel")
-                            .on_press(Message::DialogEditorClose),
+                        widget::button::standard("Cancel").on_press(Message::DialogEditorClose),
                     )
                     .into(),
                 EditorDialog::Find {
@@ -792,9 +806,7 @@ impl cosmic::Application for AppModel {
                                 .size(self.fs(14.0)),
                         );
                     if let Some(status) = status {
-                        body = body.push(
-                            widget::text::caption(status.clone()).size(self.fs(12.0)),
-                        );
+                        body = body.push(widget::text::caption(status.clone()).size(self.fs(12.0)));
                     }
                     widget::dialog()
                         .title("Find and replace")
@@ -808,8 +820,7 @@ impl cosmic::Application for AppModel {
                                 .on_press(Message::DialogReplaceOne),
                         )
                         .tertiary_action(
-                            widget::button::standard("Close")
-                                .on_press(Message::DialogEditorClose),
+                            widget::button::standard("Close").on_press(Message::DialogEditorClose),
                         )
                         .into()
                 }
@@ -824,8 +835,7 @@ impl cosmic::Application for AppModel {
                         .file_name()
                         .map(|name| name.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    let diff: String =
-                        plan.diff.lines().take(220).collect::<Vec<_>>().join("\n");
+                    let diff: String = plan.diff.lines().take(220).collect::<Vec<_>>().join("\n");
                     let body = if plan.reason.is_empty() {
                         "The model proposes this change. Nothing is written until you approve."
                             .to_string()
@@ -846,12 +856,10 @@ impl cosmic::Application for AppModel {
                             .height(Length::Fixed(320.0)),
                         )
                         .primary_action(
-                            widget::button::suggested("Apply")
-                                .on_press(Message::ApprovePending),
+                            widget::button::suggested("Apply").on_press(Message::ApprovePending),
                         )
                         .secondary_action(
-                            widget::button::destructive("Deny")
-                                .on_press(Message::DenyPending),
+                            widget::button::destructive("Deny").on_press(Message::DenyPending),
                         )
                         .into()
                 }
@@ -880,8 +888,7 @@ impl cosmic::Application for AppModel {
                                 .on_press(Message::ApprovePending),
                         )
                         .secondary_action(
-                            widget::button::destructive("Deny")
-                                .on_press(Message::DenyPending),
+                            widget::button::destructive("Deny").on_press(Message::DenyPending),
                         )
                         .into()
                 }
@@ -914,8 +921,7 @@ impl cosmic::Application for AppModel {
                                 .on_press(Message::ApprovePending),
                         )
                         .secondary_action(
-                            widget::button::destructive("Deny")
-                                .on_press(Message::DenyPending),
+                            widget::button::destructive("Deny").on_press(Message::DenyPending),
                         )
                         .into()
                 }
@@ -953,19 +959,13 @@ impl cosmic::Application for AppModel {
                 .secondary_action(
                     widget::button::destructive("Discard").on_press(Message::DialogDiscard),
                 )
-                .tertiary_action(
-                    widget::button::standard("Cancel").on_press(Message::DialogCancel),
-                )
+                .tertiary_action(widget::button::standard("Cancel").on_press(Message::DialogCancel))
                 .into(),
         )
     }
 
     fn header_center(&self) -> Vec<Element<'_, Self::Message>> {
-        vec![
-            widget::text::title4("CossI")
-                .size(self.fs(16.0))
-                .into(),
-        ]
+        vec![widget::text::title4("CossI").size(self.fs(16.0)).into()]
     }
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
@@ -1036,10 +1036,7 @@ impl cosmic::Application for AppModel {
             .push(widget::container(self.chat_pane()).width(chat_width))
             .push(widget::container(self.chat_strip()).width(strip_width));
 
-        widget::toaster(
-            &self.toasts,
-            body.width(Length::Fill).height(Length::Fill),
-        )
+        widget::toaster(&self.toasts, body.width(Length::Fill).height(Length::Fill))
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
@@ -1116,8 +1113,9 @@ impl cosmic::Application for AppModel {
         _new_theme: &cosmic::cosmic_theme::Theme,
     ) -> Task<cosmic::Action<Self::Message>> {
         if self.config.theme == ThemeChoice::System {
-            return cosmic::command::set_theme::<Message>(ThemeChoice::System
-                .resolve(self.core.system_theme()));
+            return cosmic::command::set_theme::<Message>(
+                ThemeChoice::System.resolve(self.core.system_theme()),
+            );
         }
         Task::none()
     }
@@ -1128,8 +1126,35 @@ impl cosmic::Application for AppModel {
         _new_theme: &cosmic::cosmic_theme::ThemeMode,
     ) -> Task<cosmic::Action<Self::Message>> {
         if self.config.theme == ThemeChoice::System {
-            return cosmic::command::set_theme::<Message>(ThemeChoice::System
-                .resolve(self.core.system_theme()));
+            return cosmic::command::set_theme::<Message>(
+                ThemeChoice::System.resolve(self.core.system_theme()),
+            );
+        }
+        Task::none()
+    }
+
+    fn dbus_activation(
+        &mut self,
+        msg: cosmic::dbus_activation::Message,
+    ) -> Task<cosmic::Action<Self::Message>> {
+        use cosmic::dbus_activation::Details;
+        match msg.msg {
+            Details::Activate => {}
+            Details::Open { url } => {
+                if let Some(path) = url.iter().find_map(|u| u.to_file_path().ok()) {
+                    return Task::done(cosmic::Action::App(Message::SetProject(path)));
+                }
+            }
+            Details::ActivateAction { args, .. } => {
+                // Relaunching on a directory makes it the project folder.
+                if let Some(dir) = args
+                    .iter()
+                    .map(std::path::PathBuf::from)
+                    .find(|p| p.is_dir())
+                {
+                    return Task::done(cosmic::Action::App(Message::SetProject(dir)));
+                }
+            }
         }
         Task::none()
     }
@@ -1137,6 +1162,19 @@ impl cosmic::Application for AppModel {
     fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
         match message {
             Message::Noop => Task::none(),
+
+            Message::SetMode(mode) => {
+                self.mode = mode;
+                self.apply_mode();
+                self.persist(move |config| config.mode = mode);
+                // Rebuild tool filtering is automatic via tool_definitions();
+                Task::none()
+            }
+
+            Message::SetProject(path) => {
+                self.set_project(path);
+                Task::none()
+            }
 
             Message::ToggleExplorer => {
                 self.left_open = !self.left_open;
@@ -1385,10 +1423,9 @@ impl cosmic::Application for AppModel {
                 let seq = self.file_click_seq;
                 self.pending_file_click = Some((path.clone(), seq));
                 let pending = path.clone();
-                Task::perform(
-                    tokio::time::sleep(Duration::from_millis(450)),
-                    move |_| Message::FileClickSettled(pending, seq),
-                )
+                Task::perform(tokio::time::sleep(Duration::from_millis(450)), move |_| {
+                    Message::FileClickSettled(pending, seq)
+                })
                 .map(cosmic::Action::App)
             }
 
@@ -1410,7 +1447,11 @@ impl cosmic::Application for AppModel {
 
                 if !self.attached.contains(&path) {
                     if !self.composer.is_empty()
-                        && !self.composer.chars().last().is_some_and(char::is_whitespace)
+                        && !self
+                            .composer
+                            .chars()
+                            .last()
+                            .is_some_and(char::is_whitespace)
                     {
                         self.composer.push(' ');
                     }
@@ -1438,10 +1479,7 @@ impl cosmic::Application for AppModel {
 
             Message::SelectAll => {
                 if let Some(index) = self.active
-                    && let Some(doc) = self
-                        .tabs
-                        .get_mut(index)
-                        .and_then(Tab::doc_mut)
+                    && let Some(doc) = self.tabs.get_mut(index).and_then(Tab::doc_mut)
                 {
                     doc.buffer.select_all();
                 }
@@ -1532,11 +1570,7 @@ impl cosmic::Application for AppModel {
                 {
                     self.speaking = None;
                 }
-                let changed = self
-                    .watcher
-                    .as_ref()
-                    .map(FsWatcher::drain)
-                    .unwrap_or(false);
+                let changed = self.watcher.as_ref().map(FsWatcher::drain).unwrap_or(false);
 
                 if !changed {
                     return Task::none();
@@ -1556,9 +1590,7 @@ impl cosmic::Application for AppModel {
                     return Task::perform(
                         async move {
                             let mut all = Vec::new();
-                            for (endpoint, lane) in
-                                [(gpu, 0usize), (cpu, 1), (nas, 2)]
-                            {
+                            for (endpoint, lane) in [(gpu, 0usize), (cpu, 1), (nas, 2)] {
                                 if let Ok(models) = ollama::ps(endpoint).await {
                                     for model in models {
                                         all.push((lane, model));
@@ -1573,11 +1605,8 @@ impl cosmic::Application for AppModel {
                 }
 
                 if let Some(root) = &self.project {
-                    return Task::perform(
-                        watcher::git_status(root.clone()),
-                        Message::GitStatus,
-                    )
-                    .map(cosmic::Action::App);
+                    return Task::perform(watcher::git_status(root.clone()), Message::GitStatus)
+                        .map(cosmic::Action::App);
                 }
                 Task::none()
             }
@@ -1592,7 +1621,10 @@ impl cosmic::Application for AppModel {
                 self.editing_assistant = Some(Assistant {
                     id: format!("assistant-{}", self.assistants.len() + 1),
                     name: "New assistant".into(),
-                    model: self.chat_model.clone().unwrap_or_else(|| "qwen3.5:4b".into()),
+                    model: self
+                        .chat_model
+                        .clone()
+                        .unwrap_or_else(|| "qwen3.5:4b".into()),
                     lane: self.chat_lane,
                     num_ctx: 32768,
                     temperature: 0.2,
@@ -1997,26 +2029,17 @@ impl cosmic::Application for AppModel {
                 }
                 self.kill_at.retain(|name, deadline| {
                     if *deadline <= now {
-                        return self
-                            .runtime
-                            .iter()
-                            .any(|(_, model)| &model.name == name);
+                        return self.runtime.iter().any(|(_, model)| &model.name == name);
                     }
                     true
                 });
                 if self.pending_kill.is_none() && !self.kill_at.is_empty() {
                     for (name, deadline) in &self.kill_at {
                         if *deadline <= now
-                            && let Some((lane, _)) = self
-                                .runtime
-                                .iter()
-                                .find(|(_, model)| &model.name == name)
+                            && let Some((lane, _)) =
+                                self.runtime.iter().find(|(_, model)| &model.name == name)
                         {
-                            let names = self
-                                .kill_at
-                                .keys()
-                                .cloned()
-                                .collect::<Vec<_>>();
+                            let names = self.kill_at.keys().cloned().collect::<Vec<_>>();
                             self.pending_kill = Some((*lane, names));
                             break;
                         }
@@ -2046,7 +2069,9 @@ impl cosmic::Application for AppModel {
                 self.kill_at
                     .insert(model.clone(), Instant::now() + Duration::from_secs(300));
                 let _ = lane;
-                self.toast(format!("{model} will be killed in 5 minutes if still loaded"))
+                self.toast(format!(
+                    "{model} will be killed in 5 minutes if still loaded"
+                ))
             }
 
             Message::CancelKill => {
@@ -2100,11 +2125,7 @@ impl cosmic::Application for AppModel {
                 let Some(index) = self.active else {
                     return Task::none();
                 };
-                let is_code = self
-                    .tabs
-                    .get(index)
-                    .map(Tab::is_code)
-                    .unwrap_or(false);
+                let is_code = self.tabs.get(index).map(Tab::is_code).unwrap_or(false);
                 if !is_code {
                     return Task::none();
                 }
@@ -2116,8 +2137,7 @@ impl cosmic::Application for AppModel {
                     .and_then(Tab::doc)
                     .map(|doc| doc.buffer.line_count())
                     .unwrap_or(1);
-                let chars_per_line =
-                    editor::chars_per_line(pane_width, line_count, font_size);
+                let chars_per_line = editor::chars_per_line(pane_width, line_count, font_size);
                 let Some(doc) = self.tabs.get_mut(index).and_then(Tab::doc_mut) else {
                     return Task::none();
                 };
@@ -2131,10 +2151,7 @@ impl cosmic::Application for AppModel {
                 if changed {
                     doc.dirty = true;
                 }
-                self.cursor = (
-                    doc.buffer.cursor.0 + 1,
-                    doc.buffer.cursor.1 + 1,
-                );
+                self.cursor = (doc.buffer.cursor.0 + 1, doc.buffer.cursor.1 + 1);
                 editor::keep_visible_wrapped(
                     &doc.buffer,
                     &mut self.editor_state,
@@ -2187,11 +2204,8 @@ impl cosmic::Application for AppModel {
                     .and_then(Tab::doc)
                     .map(|doc| doc.buffer.line_count())
                     .unwrap_or(1);
-                let chars_per_line = editor::chars_per_line(
-                    self.editor_pane_width(),
-                    line_count,
-                    font_size,
-                );
+                let chars_per_line =
+                    editor::chars_per_line(self.editor_pane_width(), line_count, font_size);
                 let digits = editor::gutter_width(line_count, font_size);
                 let column = match self.editor_state.hover {
                     Some((hover_line, x, y)) if hover_line == line => {
@@ -2281,8 +2295,7 @@ impl cosmic::Application for AppModel {
                     .and_then(Tab::doc)
                     .map(|doc| doc.buffer.line_count())
                     .unwrap_or(1);
-                let chars_per_line =
-                    editor::chars_per_line(pane_width, line_count, font_size);
+                let chars_per_line = editor::chars_per_line(pane_width, line_count, font_size);
                 let Some(doc) = self.tabs.get_mut(index).and_then(Tab::doc_mut) else {
                     return Task::none();
                 };
@@ -2444,11 +2457,9 @@ impl cosmic::Application for AppModel {
                 let endpoint = self.embedding_endpoint();
                 let model = self.embedding_model();
                 let task = self.toast("Indexing project — this runs in the background");
-                let build = Task::perform(
-                    rag::build(root, endpoint, model, false),
-                    Message::RagBuilt,
-                )
-                .map(cosmic::Action::App);
+                let build =
+                    Task::perform(rag::build(root, endpoint, model, false), Message::RagBuilt)
+                        .map(cosmic::Action::App);
                 Task::batch([task, build])
             }
 
@@ -2463,7 +2474,10 @@ impl cosmic::Application for AppModel {
                             // means nothing was actually indexed.
                             self.jobs.mark_verifying(id, format!("{chunks} chunks"));
                             if chunks == 0 {
-                                self.jobs.fail(id, "no chunks were indexed — nothing verified".to_string());
+                                self.jobs.fail(
+                                    id,
+                                    "no chunks were indexed — nothing verified".to_string(),
+                                );
                             } else {
                                 self.jobs.finish(id, format!("{chunks} chunks verified"));
                             }
@@ -2586,40 +2600,38 @@ impl cosmic::Application for AppModel {
                             "approved",
                             &plan.reason,
                         );
-                        let result = tools::read_plan(&plan)
-                            .unwrap_or_else(|why| format!("error: {why}"));
+                        let result =
+                            tools::read_plan(&plan).unwrap_or_else(|why| format!("error: {why}"));
                         self.finish_tool(result)
                     }
                     None => Task::none(),
                 }
             }
 
-            Message::DenyPending => {
-                match self.pending_approval.take() {
-                    Some(Approval::Write(plan)) => {
-                        tools::audit(&plan, false);
-                        self.finish_tool("change denied by the user".to_string())
-                    }
-                    Some(Approval::Action(plan)) => {
-                        tools::audit_action(&plan, false, "denied");
-                        self.finish_tool("action denied by the user".to_string())
-                    }
-                    Some(Approval::Read(plan)) => {
-                        let key = self.assistant_key();
-                        tools::audit_read(
-                            &key,
-                            &plan.relative,
-                            plan.start,
-                            plan.end,
-                            "ask",
-                            "denied",
-                            &plan.reason,
-                        );
-                        self.finish_tool("read denied by the user".to_string())
-                    }
-                    None => Task::none(),
+            Message::DenyPending => match self.pending_approval.take() {
+                Some(Approval::Write(plan)) => {
+                    tools::audit(&plan, false);
+                    self.finish_tool("change denied by the user".to_string())
                 }
-            }
+                Some(Approval::Action(plan)) => {
+                    tools::audit_action(&plan, false, "denied");
+                    self.finish_tool("action denied by the user".to_string())
+                }
+                Some(Approval::Read(plan)) => {
+                    let key = self.assistant_key();
+                    tools::audit_read(
+                        &key,
+                        &plan.relative,
+                        plan.start,
+                        plan.end,
+                        "ask",
+                        "denied",
+                        &plan.reason,
+                    );
+                    self.finish_tool("read denied by the user".to_string())
+                }
+                None => Task::none(),
+            },
 
             Message::ActionDone(result) => self.finish_tool(result),
 
@@ -2646,9 +2658,9 @@ impl cosmic::Application for AppModel {
                                 std::env::temp_dir().join("cossi-tts.wav"),
                             ),
                             |result| {
-                                Message::TtsReady(result.map(|()| {
-                                    std::env::temp_dir().join("cossi-tts.wav")
-                                }))
+                                Message::TtsReady(
+                                    result.map(|()| std::env::temp_dir().join("cossi-tts.wav")),
+                                )
                             },
                         )
                         .map(cosmic::Action::App);
@@ -2660,8 +2672,7 @@ impl cosmic::Application for AppModel {
                 {
                     db.add(&key, "assistant", &last.content);
                 }
-                if self.config.notify_ai
-                    && notify::allowed(self.config.notify_policy, self.focused)
+                if self.config.notify_ai && notify::allowed(self.config.notify_policy, self.focused)
                 {
                     let preview: String = self
                         .messages
@@ -2696,9 +2707,8 @@ impl cosmic::Application for AppModel {
                                     .iter()
                                     .any(|model| &model.name == name)
                             });
-                            self.chat_model = preferred.or_else(|| {
-                                ollama::pick_default_model(&self.lane_models[lane])
-                            });
+                            self.chat_model = preferred
+                                .or_else(|| ollama::pick_default_model(&self.lane_models[lane]));
                         }
                     }
                     Err(why) => {
@@ -2934,11 +2944,7 @@ impl cosmic::Application for AppModel {
                 });
                 self.streaming = true;
 
-                let system = format!(
-                    "{}\n\n{}",
-                    self.system_prompt(),
-                    self.context_block()
-                );
+                let system = format!("{}\n\n{}", self.system_prompt(), self.context_block());
                 let mut wire = vec![ChatMessage::system(system)];
                 for message in &self.messages {
                     if message.content.is_empty() || message.role == Role::Tool {
@@ -3136,13 +3142,19 @@ impl AppModel {
         if !self.tools_enabled {
             return Vec::new();
         }
+        let allow_writes = self.effective_allow_writes();
+        let build = self.mode.is_build();
         tools::definitions()
             .into_iter()
             .filter(|definition| {
-                if self.allow_writes {
+                let name = definition["function"]["name"].as_str().unwrap_or("");
+                // Plan mode: read-limited tools only.
+                if !build {
+                    return crate::skills::READ_ONLY_TOOLS.contains(&name);
+                }
+                if allow_writes {
                     return true;
                 }
-                let name = definition["function"]["name"].as_str().unwrap_or("");
                 !tools::is_gated_tool(name)
             })
             .collect()
@@ -3202,14 +3214,11 @@ impl AppModel {
             .unwrap_or(4)
             .clamp(1, 10) as usize;
 
-        let vector = match rag::embed_blocking(
-            &self.embedding_endpoint(),
-            &self.embedding_model(),
-            query,
-        ) {
-            Ok(vector) => vector,
-            Err(why) => return format!("error: embedding failed ({why})"),
-        };
+        let vector =
+            match rag::embed_blocking(&self.embedding_endpoint(), &self.embedding_model(), query) {
+                Ok(vector) => vector,
+                Err(why) => return format!("error: embedding failed ({why})"),
+            };
 
         let hits = rag::search_with(index, &vector, query, k);
         if hits.is_empty() {
@@ -3269,10 +3278,16 @@ impl AppModel {
             let name = call.function.name.clone();
             let args = call.function.arguments.clone();
 
-            if tools::is_gated_tool(&name) && !self.allow_writes {
+            if tools::is_gated_tool(&name) && !self.effective_allow_writes() {
                 return self.finish_tool(
                     "error: writes and commands are disabled for this assistant".to_string(),
                 );
+            }
+
+            if !self.mode.is_build() && tools::is_gated_tool(&name) {
+                return self.finish_tool(format!(
+                    "error: tool `{name}` is not available in Plan mode; switch to Build to make changes"
+                ));
             }
 
             if name == "file.read" {
@@ -3310,8 +3325,8 @@ impl AppModel {
                             "policy-allow",
                             &plan.reason,
                         );
-                        let result = tools::read_plan(&plan)
-                            .unwrap_or_else(|why| format!("error: {why}"));
+                        let result =
+                            tools::read_plan(&plan).unwrap_or_else(|why| format!("error: {why}"));
                         return self.finish_tool(result);
                     }
                     PermPolicy::Ask => {
@@ -3342,9 +3357,8 @@ impl AppModel {
             }
 
             if tools::is_write_tool(&name) && self.permissions.write == PermPolicy::Deny {
-                return self.finish_tool(
-                    "error: the permission policy denies file changes".to_string(),
-                );
+                return self
+                    .finish_tool("error: the permission policy denies file changes".to_string());
             }
 
             if tools::is_action_tool(&name) {
@@ -3554,12 +3568,7 @@ impl AppModel {
                 }
                 let rank = if needle.is_empty() {
                     2
-                } else if lower
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("")
-                    .starts_with(&needle)
-                {
+                } else if lower.rsplit('/').next().unwrap_or("").starts_with(&needle) {
                     0
                 } else if lower.starts_with(&needle) {
                     1
@@ -3571,7 +3580,11 @@ impl AppModel {
             .collect();
 
         matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        matches.into_iter().take(8).map(|(_, _, path)| path).collect()
+        matches
+            .into_iter()
+            .take(8)
+            .map(|(_, _, path)| path)
+            .collect()
     }
 
     fn accept_mention(&mut self) {
@@ -3614,10 +3627,7 @@ impl AppModel {
         let mut budget = TOTAL;
 
         if let Some(root) = &self.project {
-            out.push_str(&format!(
-                "Project root: {}\nTop level: ",
-                root.display()
-            ));
+            out.push_str(&format!("Project root: {}\nTop level: ", root.display()));
             let mut names: Vec<String> = self
                 .tree
                 .as_ref()
@@ -3663,9 +3673,7 @@ impl AppModel {
                 .and_then(|root| path.strip_prefix(root).ok())
                 .unwrap_or(path)
                 .display();
-            out.push_str(&format!(
-                "\nFile: {relative}\n```\n{snippet}\n```\n"
-            ));
+            out.push_str(&format!("\nFile: {relative}\n```\n{snippet}\n```\n"));
         }
 
         out
@@ -3685,11 +3693,8 @@ impl AppModel {
         if let Some(root) = &self.project {
             self.tree = Some(Tree::load(root.clone()));
             self.git.clear();
-            return Task::perform(
-                watcher::git_status(root.clone()),
-                Message::GitStatus,
-            )
-            .map(cosmic::Action::App);
+            return Task::perform(watcher::git_status(root.clone()), Message::GitStatus)
+                .map(cosmic::Action::App);
         }
         Task::none()
     }
@@ -3718,9 +3723,7 @@ impl AppModel {
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_default();
-            tab::save(doc)
-                .map(|()| name)
-                .map_err(|why| why.to_string())
+            tab::save(doc).map(|()| name).map_err(|why| why.to_string())
         };
         if result.is_ok() && self.is_policy_path(&path) {
             self.reload_permissions();
@@ -4045,16 +4048,23 @@ impl AppModel {
         if let Some(tree) = &self.tree {
             let changed = self.git.len();
             let mut meta = widget::row::with_capacity(2).spacing(8);
-            meta = meta.push(widget::text::caption(tree.root.display().to_string()).size(self.fs(12.0)));
+            meta = meta
+                .push(widget::text::caption(tree.root.display().to_string()).size(self.fs(12.0)));
             if changed > 0 {
-                meta = meta.push(widget::text::caption(format!("{changed} changed")).size(self.fs(12.0)));
+                meta = meta
+                    .push(widget::text::caption(format!("{changed} changed")).size(self.fs(12.0)));
             }
             column = column.push(meta);
 
             let mut list = widget::column::with_capacity(tree.entries.len()).spacing(1);
             for entry in &tree.entries {
                 let badge = self.git.get(&entry.path).map(|code| git_letter(code));
-                list = list.push(tree_row(entry, tree.selected.as_deref(), badge, self.config.ui_scale));
+                list = list.push(tree_row(
+                    entry,
+                    tree.selected.as_deref(),
+                    badge,
+                    self.config.ui_scale,
+                ));
             }
             column = column.push(widget::scrollable(list).height(Length::Fill));
         } else {
@@ -4119,10 +4129,7 @@ impl AppModel {
                 let toolbar = widget::row::with_capacity(4)
                     .spacing(6)
                     .align_y(Alignment::Center)
-                    .push(
-                        widget::button::standard("−")
-                            .on_press(Message::ImageZoom(-0.25)),
-                    )
+                    .push(widget::button::standard("−").on_press(Message::ImageZoom(-0.25)))
                     .push(
                         widget::text::caption(if zoom <= 0.0 {
                             "fit".to_string()
@@ -4131,14 +4138,8 @@ impl AppModel {
                         })
                         .size(self.fs(11.0)),
                     )
-                    .push(
-                        widget::button::standard("+")
-                            .on_press(Message::ImageZoom(0.25)),
-                    )
-                    .push(
-                        widget::button::standard("Fit")
-                            .on_press(Message::ImageFit),
-                    );
+                    .push(widget::button::standard("+").on_press(Message::ImageZoom(0.25)))
+                    .push(widget::button::standard("Fit").on_press(Message::ImageFit));
 
                 let body: Element<Message> = if zoom <= 0.0 {
                     widget::container(
@@ -4185,9 +4186,7 @@ impl AppModel {
             .align_y(Alignment::Center)
             .spacing(8)
             .padding([6, 12])
-            .push(
-                widget::text::caption(tab.tooltip()).size(self.fs(12.0)),
-            )
+            .push(widget::text::caption(tab.tooltip()).size(self.fs(12.0)))
             .push(widget::space::horizontal());
 
         if let Some(control) = header_right {
@@ -4251,11 +4250,7 @@ impl AppModel {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "No project selected".to_string());
 
-        let files = self
-            .tree
-            .as_ref()
-            .map(Tree::top_level_count)
-            .unwrap_or(0);
+        let files = self.tree.as_ref().map(Tree::top_level_count).unwrap_or(0);
 
         let body = widget::column::with_capacity(8)
             .spacing(14)
@@ -4320,7 +4315,11 @@ impl AppModel {
                 choice.lane == self.chat_lane
                     && self.chat_model.as_deref() == Some(choice.name.as_str())
             })
-            .or(if model_names.is_empty() { None } else { Some(0) });
+            .or(if model_names.is_empty() {
+                None
+            } else {
+                Some(0)
+            });
 
         let header = widget::row::with_capacity(4)
             .align_y(Alignment::Center)
@@ -4339,10 +4338,11 @@ impl AppModel {
             .iter()
             .map(|assistant| assistant.name.clone())
             .collect();
-        let assistant_index = self
-            .active_assistant
-            .as_ref()
-            .and_then(|id| self.assistants.iter().position(|assistant| &assistant.id == id));
+        let assistant_index = self.active_assistant.as_ref().and_then(|id| {
+            self.assistants
+                .iter()
+                .position(|assistant| &assistant.id == id)
+        });
 
         let pickers = widget::row::with_capacity(4)
             .align_y(Alignment::Center)
@@ -4352,11 +4352,7 @@ impl AppModel {
                 assistant_names,
                 assistant_index.unwrap_or(0),
             ))
-            .push(self.select(
-                Select::Model,
-                model_names,
-                model_index.unwrap_or(0),
-            ))
+            .push(self.select(Select::Model, model_names, model_index.unwrap_or(0)))
             .push(
                 widget::button::icon(icon::from_name("view-refresh-symbolic"))
                     .on_press(Message::FetchModels)
@@ -4401,13 +4397,14 @@ impl AppModel {
 
         if self.messages.is_empty() {
             list = list
-                .push(widget::text::body("Ask about the project, or paste an error.").size(self.fs(14.0)))
+                .push(
+                    widget::text::body("Ask about the project, or paste an error.")
+                        .size(self.fs(14.0)),
+                )
                 .push(
                     widget::text::caption(format!(
                         "{} · {} · {}",
-                        ollama::short_model_name(
-                            self.chat_model.as_deref().unwrap_or("no model")
-                        ),
+                        ollama::short_model_name(self.chat_model.as_deref().unwrap_or("no model")),
                         ollama::lane_label(self.chat_lane),
                         self.lane_endpoint()
                     ))
@@ -4432,13 +4429,10 @@ impl AppModel {
             list = list.push(widget::text::caption(format!("Error: {error}")).size(self.fs(12.0)));
         }
 
-        let mut composer = widget::column::with_capacity(5)
-            .spacing(6)
-            .padding(10);
+        let mut composer = widget::column::with_capacity(5).spacing(6).padding(10);
 
         {
-            let mut chips: Vec<Element<Message>> =
-                Vec::with_capacity(self.attached.len() + 2);
+            let mut chips: Vec<Element<Message>> = Vec::with_capacity(self.attached.len() + 2);
 
             for (index, path) in self.attached.iter().enumerate() {
                 let name = path
@@ -4485,11 +4479,7 @@ impl AppModel {
                 );
             }
 
-            composer = composer.push(
-                widget::row::with_children(chips)
-                    .spacing(4)
-                    .wrap(),
-            );
+            composer = composer.push(widget::row::with_children(chips).spacing(4).wrap());
         }
 
         let suggestions = self.mention_suggestions();
@@ -4575,19 +4565,16 @@ impl AppModel {
                 .push(widget::button::suggested("Send").on_press(Message::SendChat)),
         );
 
-        let mut transcript = widget::column::with_capacity(2)
-            .spacing(4)
-            .push(
-                widget::scrollable(list)
-                    .id(cosmic::iced::widget::Id::new(CHAT_SCROLL_ID))
-                    .on_scroll(|viewport| Message::ChatScrolled(viewport.relative_offset().y))
-                    .height(Length::Fill),
-            );
+        let mut transcript = widget::column::with_capacity(2).spacing(4).push(
+            widget::scrollable(list)
+                .id(cosmic::iced::widget::Id::new(CHAT_SCROLL_ID))
+                .on_scroll(|viewport| Message::ChatScrolled(viewport.relative_offset().y))
+                .height(Length::Fill),
+        );
         if !self.chat_follow {
             transcript = transcript.push(
                 widget::container(
-                    widget::button::standard("Jump to latest ↓")
-                        .on_press(Message::JumpToLatest),
+                    widget::button::standard("Jump to latest ↓").on_press(Message::JumpToLatest),
                 )
                 .padding([0, 0, 6, 0])
                 .align_x(Alignment::Center)
@@ -4649,14 +4636,16 @@ impl AppModel {
         let dot = widget::container(widget::space::horizontal())
             .width(Length::Fixed(10.0))
             .height(Length::Fixed(10.0))
-            .style(move |_theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
-                background: Some(color.into()),
-                border: cosmic::iced::Border {
-                    radius: 10.0.into(),
+            .style(
+                move |_theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                    background: Some(color.into()),
+                    border: cosmic::iced::Border {
+                        radius: 10.0.into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            });
+            );
 
         widget::tooltip::tooltip(
             dot,
@@ -4682,6 +4671,54 @@ impl AppModel {
             self.permissions_error = store.error.clone();
         }
         self.policy_store = store;
+        self.apply_mode();
+    }
+
+    /// Apply `AppMode` on top of policy-derived permissions.
+    /// Plan: force write/exec/git deny. Build: upgrade ask->allow but never
+    /// override an explicit deny. Root-containment + secrets stay regardless.
+    fn apply_mode(&mut self) {
+        use permissions::Policy;
+        match self.mode {
+            crate::skills::AppMode::Plan => {
+                self.permissions.write = Policy::Deny;
+                self.permissions.exec = Policy::Deny;
+                self.permissions.git = Policy::Deny;
+            }
+            crate::skills::AppMode::Build => {
+                if self.permissions.write != Policy::Deny {
+                    self.permissions.write = Policy::Allow;
+                }
+                if self.permissions.exec != Policy::Deny {
+                    self.permissions.exec = Policy::Allow;
+                }
+                if self.permissions.git != Policy::Deny {
+                    self.permissions.git = Policy::Allow;
+                }
+                self.permissions.list = Policy::Allow;
+            }
+        }
+    }
+
+    /// Re-select the project root (e.g. single-instance relaunch on a directory).
+    fn set_project(&mut self, root: std::path::PathBuf) {
+        let root = root.canonicalize().unwrap_or(root);
+        if !root.is_dir() {
+            return;
+        }
+        self.project = Some(root.clone());
+        self.tree = Some(Tree::load(root.clone()));
+        self.watcher = watcher::spawn(root.clone());
+        self.rag = None;
+        self.index_job = None;
+        self.reload_permissions();
+        let saved = root.display().to_string();
+        self.persist(move |config| config.last_project = saved);
+    }
+
+    /// Whether writes/commands may run (assistant tools + mode).
+    fn effective_allow_writes(&self) -> bool {
+        self.allow_writes || self.mode.is_build()
     }
 
     fn blur_editor(&mut self) {
@@ -4728,8 +4765,7 @@ impl AppModel {
         match permissions::grant_read_allow(&global, relative) {
             Ok(()) => self.reload_permissions(),
             Err(why) => {
-                self.permissions_error =
-                    Some(format!("could not save read permission: {why}"));
+                self.permissions_error = Some(format!("could not save read permission: {why}"));
             }
         }
     }
@@ -4792,15 +4828,14 @@ impl AppModel {
         let tool_names: Vec<String> = self
             .tool_definitions()
             .iter()
-            .filter_map(|definition| {
-                definition["function"]["name"].as_str().map(str::to_string)
-            })
+            .filter_map(|definition| definition["function"]["name"].as_str().map(str::to_string))
             .collect();
         sections.push(crate::skills::loops_section(
             &tool_names,
             self.tools_enabled,
-            self.allow_writes,
+            self.effective_allow_writes(),
         ));
+        sections.push(crate::skills::mode_section(self.mode, &project));
 
         // Honesty / verification rules.
         sections.push(
@@ -4843,11 +4878,8 @@ impl AppModel {
                 .push(widget::space::horizontal())
                 .push(widget::text::caption(changes).size(self.fs(12.0)))
                 .push(
-                    widget::text::caption(format!(
-                        "Ln {}, Col {}",
-                        self.cursor.0, self.cursor.1
-                    ))
-                    .size(self.fs(12.0)),
+                    widget::text::caption(format!("Ln {}, Col {}", self.cursor.0, self.cursor.1))
+                        .size(self.fs(12.0)),
                 )
                 .push(
                     widget::text::caption(match &self.rag {
@@ -4857,12 +4889,14 @@ impl AppModel {
                     .size(self.fs(12.0)),
                 )
                 .push(widget::text::caption(jobs).size(self.fs(12.0)))
-                .push(widget::text::caption(format!(
-                    "theme: {}",
-                    self.config.theme.label()
-                ))
-                .size(self.fs(12.0)))
-                .push(widget::text::caption(format!("v{}", env!("CARGO_PKG_VERSION"))).size(self.fs(12.0))),
+                .push(
+                    widget::text::caption(format!("theme: {}", self.config.theme.label()))
+                        .size(self.fs(12.0)),
+                )
+                .push(
+                    widget::text::caption(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .size(self.fs(12.0)),
+                ),
         )
         .class(cosmic::style::Container::Primary)
         .width(Length::Fill)
@@ -4885,9 +4919,7 @@ impl AppModel {
             .push(widget::text(title).size(self.fs(14.0)));
 
         if let Some(description) = description {
-            labels = labels.push(
-                widget::text::caption(description).size(self.fs(11.0)),
-            );
+            labels = labels.push(widget::text::caption(description).size(self.fs(11.0)));
         }
 
         widget::row::with_capacity(2)
@@ -4967,20 +4999,15 @@ impl AppModel {
         policy.push_str(&format!("git: {}", self.permissions.git.label()));
 
         let mut global_actions = widget::row::with_capacity(2).spacing(6);
-        global_actions = global_actions.push(
-            widget::button::standard("Edit JSON")
-                .on_press(Message::EditPermissions(false)),
-        );
-        global_actions = global_actions.push(
-            widget::button::destructive("Reset global")
-                .on_press(Message::ResetPermissions),
-        );
+        global_actions = global_actions
+            .push(widget::button::standard("Edit JSON").on_press(Message::EditPermissions(false)));
+        global_actions = global_actions
+            .push(widget::button::destructive("Reset global").on_press(Message::ResetPermissions));
 
         let mut project_actions = widget::row::with_capacity(1).spacing(6);
         if project_path.is_some() {
             project_actions = project_actions.push(
-                widget::button::standard("Edit JSON")
-                    .on_press(Message::EditPermissions(true)),
+                widget::button::standard("Edit JSON").on_press(Message::EditPermissions(true)),
             );
         }
 
@@ -5055,8 +5082,10 @@ impl AppModel {
     }
 
     fn settings_view(&self) -> Element<'_, Message> {
-        let theme_options: Vec<String> =
-            ThemeChoice::ALL.iter().map(|c| c.label().to_string()).collect();
+        let theme_options: Vec<String> = ThemeChoice::ALL
+            .iter()
+            .map(|c| c.label().to_string())
+            .collect();
         let close_options: Vec<String> = CloseAction::ALL
             .iter()
             .map(|c| c.label().to_string())
@@ -5166,38 +5195,42 @@ impl AppModel {
         let mut assistant_rows: Vec<Element<'_, Message>> = Vec::new();
         for assistant in &self.assistants {
             let active = self.active_assistant.as_deref() == Some(assistant.id.as_str());
-            assistant_rows.push(self.settings_row_owned(
-                assistant.name.clone(),
-                Some(format!(
-                    "{} · {} · tools {}",
-                    ollama::lane_label(assistant.lane),
-                    assistant.model,
-                    assistant.tools
-                )),
-                widget::row::with_capacity(3)
-                    .spacing(6)
-                    .push(
-                        widget::button::standard(if active { "Active" } else { "Use" })
-                            .on_press(Message::UseAssistant(assistant.id.clone())),
-                    )
-                    .push(
-                        widget::button::standard("Edit")
-                            .on_press(Message::EditAssistant(assistant.id.clone())),
-                    )
-                    .push(
-                        widget::button::destructive("Delete")
-                            .on_press(Message::DeleteAssistant(assistant.id.clone())),
-                    )
-                    .into(),
-            ));
+            assistant_rows.push(
+                self.settings_row_owned(
+                    assistant.name.clone(),
+                    Some(format!(
+                        "{} · {} · tools {}",
+                        ollama::lane_label(assistant.lane),
+                        assistant.model,
+                        assistant.tools
+                    )),
+                    widget::row::with_capacity(3)
+                        .spacing(6)
+                        .push(
+                            widget::button::standard(if active { "Active" } else { "Use" })
+                                .on_press(Message::UseAssistant(assistant.id.clone())),
+                        )
+                        .push(
+                            widget::button::standard("Edit")
+                                .on_press(Message::EditAssistant(assistant.id.clone())),
+                        )
+                        .push(
+                            widget::button::destructive("Delete")
+                                .on_press(Message::DeleteAssistant(assistant.id.clone())),
+                        )
+                        .into(),
+                ),
+            );
         }
-        assistant_rows.push(self.settings_row_owned(
-            "New assistant".to_string(),
-            Some("Name, model, parameters, skills, voice and tools".to_string()),
-            widget::button::standard("New")
-                .on_press(Message::NewAssistant)
-                .into(),
-        ));
+        assistant_rows.push(
+            self.settings_row_owned(
+                "New assistant".to_string(),
+                Some("Name, model, parameters, skills, voice and tools".to_string()),
+                widget::button::standard("New")
+                    .on_press(Message::NewAssistant)
+                    .into(),
+            ),
+        );
 
         if let Some(draft) = &self.editing_assistant {
             let lane_index = draft.lane.min(2);
@@ -5212,24 +5245,28 @@ impl AppModel {
                 .position(|name| name == &draft.kokoro_voice)
                 .unwrap_or(0);
 
-            assistant_rows.push(self.settings_row_owned(
-                "Name".to_string(),
-                None,
-                widget::text_input("Assistant name", &draft.name)
-                    .on_input(Message::AssistantName)
-                    .size(self.fs(13.0))
-                    .width(Length::Fixed(220.0))
-                    .into(),
-            ));
-            assistant_rows.push(self.settings_row_owned(
-                "Model".to_string(),
-                Some("Exact Ollama tag, e.g. qwen3.5:4b".to_string()),
-                widget::text_input("model tag", &draft.model)
-                    .on_input(Message::AssistantModel)
-                    .size(self.fs(13.0))
-                    .width(Length::Fixed(220.0))
-                    .into(),
-            ));
+            assistant_rows.push(
+                self.settings_row_owned(
+                    "Name".to_string(),
+                    None,
+                    widget::text_input("Assistant name", &draft.name)
+                        .on_input(Message::AssistantName)
+                        .size(self.fs(13.0))
+                        .width(Length::Fixed(220.0))
+                        .into(),
+                ),
+            );
+            assistant_rows.push(
+                self.settings_row_owned(
+                    "Model".to_string(),
+                    Some("Exact Ollama tag, e.g. qwen3.5:4b".to_string()),
+                    widget::text_input("model tag", &draft.model)
+                        .on_input(Message::AssistantModel)
+                        .size(self.fs(13.0))
+                        .width(Length::Fixed(220.0))
+                        .into(),
+                ),
+            );
             assistant_rows.push(self.settings_row_owned(
                 "Lane".to_string(),
                 None,
@@ -5248,62 +5285,70 @@ impl AppModel {
                     tool_index,
                 ),
             ));
-            assistant_rows.push(self.settings_row_owned(
-                "Context".to_string(),
-                Some(format!("{} tokens", draft.num_ctx)),
-                widget::slider(4096.0..=131072.0, draft.num_ctx as f32, Message::AssistantCtx)
+            assistant_rows.push(
+                self.settings_row_owned(
+                    "Context".to_string(),
+                    Some(format!("{} tokens", draft.num_ctx)),
+                    widget::slider(
+                        4096.0..=131072.0,
+                        draft.num_ctx as f32,
+                        Message::AssistantCtx,
+                    )
                     .into(),
-            ));
+                ),
+            );
             assistant_rows.push(self.settings_row_owned(
                 "Temperature".to_string(),
                 Some(format!("{:.2}", draft.temperature)),
                 widget::slider(0.0..=1.5, draft.temperature, Message::AssistantTemp).into(),
             ));
-            assistant_rows.push(self.settings_row_owned(
-                "Voice".to_string(),
-                Some("Speak replies with this assistant's voice".to_string()),
-                widget::toggler(draft.voice)
-                    .on_toggle(Message::AssistantVoice)
-                    .into(),
-            ));
+            assistant_rows.push(
+                self.settings_row_owned(
+                    "Voice".to_string(),
+                    Some("Speak replies with this assistant's voice".to_string()),
+                    widget::toggler(draft.voice)
+                        .on_toggle(Message::AssistantVoice)
+                        .into(),
+                ),
+            );
             assistant_rows.push(self.settings_row_owned(
                 "Kokoro voice".to_string(),
                 None,
                 self.select(Select::AssistantVoiceName, voice_names, voice_index),
             ));
-            assistant_rows.push(self.settings_row_owned(
-                "Skills".to_string(),
-                Some("Comma-separated working skills added to the prompt".to_string()),
-                widget::text_input("skills", &draft.skills)
-                    .on_input(Message::AssistantSkills)
-                    .size(self.fs(13.0))
-                    .width(Length::Fixed(220.0))
-                    .into(),
-            ));
-            assistant_rows.push(self.settings_row_owned(
-                "System prompt".to_string(),
-                None,
-                widget::text_input("system prompt", &draft.system_prompt)
-                    .on_input(Message::AssistantPrompt)
-                    .size(self.fs(13.0))
-                    .width(Length::Fixed(220.0))
-                    .into(),
-            ));
-            assistant_rows.push(self.settings_row_owned(
-                "Editing".to_string(),
-                Some(format!("Unsaved changes to {}", draft.name)),
-                widget::row::with_capacity(2)
-                    .spacing(6)
-                    .push(
-                        widget::button::suggested("Save")
-                            .on_press(Message::AssistantSave),
-                    )
-                    .push(
-                        widget::button::standard("Cancel")
-                            .on_press(Message::AssistantCancel),
-                    )
-                    .into(),
-            ));
+            assistant_rows.push(
+                self.settings_row_owned(
+                    "Skills".to_string(),
+                    Some("Comma-separated working skills added to the prompt".to_string()),
+                    widget::text_input("skills", &draft.skills)
+                        .on_input(Message::AssistantSkills)
+                        .size(self.fs(13.0))
+                        .width(Length::Fixed(220.0))
+                        .into(),
+                ),
+            );
+            assistant_rows.push(
+                self.settings_row_owned(
+                    "System prompt".to_string(),
+                    None,
+                    widget::text_input("system prompt", &draft.system_prompt)
+                        .on_input(Message::AssistantPrompt)
+                        .size(self.fs(13.0))
+                        .width(Length::Fixed(220.0))
+                        .into(),
+                ),
+            );
+            assistant_rows.push(
+                self.settings_row_owned(
+                    "Editing".to_string(),
+                    Some(format!("Unsaved changes to {}", draft.name)),
+                    widget::row::with_capacity(2)
+                        .spacing(6)
+                        .push(widget::button::suggested("Save").on_press(Message::AssistantSave))
+                        .push(widget::button::standard("Cancel").on_press(Message::AssistantCancel))
+                        .into(),
+                ),
+            );
         }
 
         let assistants_section = self.settings_section("Assistants", assistant_rows);
@@ -5319,13 +5364,11 @@ impl AppModel {
             vec![
                 self.settings_row_owned(
                     "Speak replies".to_string(),
-                    Some(
-                        if voice::available() {
-                            "Kokoro ready — fully local, no browser voice".to_string()
-                        } else {
-                            "Kokoro engine not found (see RESUME.md)".to_string()
-                        },
-                    ),
+                    Some(if voice::available() {
+                        "Kokoro ready — fully local, no browser voice".to_string()
+                    } else {
+                        "Kokoro engine not found (see RESUME.md)".to_string()
+                    }),
                     widget::toggler(self.config.auto_speak)
                         .on_toggle(Message::ToggleAutoSpeak)
                         .into(),
@@ -5338,12 +5381,8 @@ impl AppModel {
                 self.settings_row(
                     "Speed",
                     None,
-                    widget::slider(
-                        0.6..=1.6,
-                        self.config.voice_speed,
-                        Message::SetVoiceSpeed,
-                    )
-                    .into(),
+                    widget::slider(0.6..=1.6, self.config.voice_speed, Message::SetVoiceSpeed)
+                        .into(),
                 ),
                 self.settings_row(
                     "Test",
@@ -5389,13 +5428,15 @@ impl AppModel {
 
         let mut runtime_rows: Vec<Element<'_, Message>> = Vec::new();
         if self.runtime.is_empty() {
-            runtime_rows.push(self.settings_row(
-                "Loaded models",
-                Some("Nothing resident on any lane"),
-                widget::button::standard("Refresh")
-                    .on_press(Message::FetchRuntime)
-                    .into(),
-            ));
+            runtime_rows.push(
+                self.settings_row(
+                    "Loaded models",
+                    Some("Nothing resident on any lane"),
+                    widget::button::standard("Refresh")
+                        .on_press(Message::FetchRuntime)
+                        .into(),
+                ),
+            );
         }
         for (lane, model) in &self.runtime {
             let vram = model.size_vram as f64 / 1_073_741_824.0;
@@ -5405,9 +5446,10 @@ impl AppModel {
                     format!("expires in {}m", seconds.num_minutes().max(0))
                 })
                 .unwrap_or_default();
-            let deadline = self.kill_at.get(&model.name).map(|deadline| {
-                deadline.saturating_duration_since(Instant::now()).as_secs()
-            });
+            let deadline = self
+                .kill_at
+                .get(&model.name)
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()).as_secs());
             let action: Element<'_, Message> = if let Some(seconds) = deadline {
                 widget::text::caption(format!("kill in {seconds}s"))
                     .size(self.fs(11.0))
@@ -5418,47 +5460,99 @@ impl AppModel {
                     .into()
             };
 
-            runtime_rows.push(self.settings_row_owned(
-                format!("{} · {}", ollama::lane_label(*lane), model.name),
-                Some(format!("{vram:.2} GB VRAM · {remaining}")),
-                widget::row::with_capacity(2)
-                    .spacing(6)
-                    .push(action)
-                    .push(
-                        widget::button::destructive("Unload")
-                            .on_press(Message::UnloadModel(*lane, model.name.clone())),
-                    )
-                    .into(),
-            ));
+            runtime_rows.push(
+                self.settings_row_owned(
+                    format!("{} · {}", ollama::lane_label(*lane), model.name),
+                    Some(format!("{vram:.2} GB VRAM · {remaining}")),
+                    widget::row::with_capacity(2)
+                        .spacing(6)
+                        .push(action)
+                        .push(
+                            widget::button::destructive("Unload")
+                                .on_press(Message::UnloadModel(*lane, model.name.clone())),
+                        )
+                        .into(),
+                ),
+            );
         }
 
         let runtime_section = self.settings_section("Runtime", runtime_rows);
 
         let permissions_section = self.settings_section(
             "Permissions",
-            vec![self.settings_row(
-                "Model permissions",
-                Some("Read, write, exec and git rules in JSON"),
-                widget::button::standard("Open")
-                    .on_press(Message::OpenPermissions)
-                    .into(),
-            )],
+            vec![
+                self.settings_row(
+                    "Model permissions",
+                    Some("Read, write, exec and git rules in JSON"),
+                    widget::button::standard("Open")
+                        .on_press(Message::OpenPermissions)
+                        .into(),
+                ),
+            ],
         );
 
         let about_section = self.settings_section(
             "About",
-            vec![self.settings_row(
-                "CossI",
-                Some("Cosmic AI coding workbench"),
-                widget::button::standard("About")
-                    .on_press(Message::OpenAbout)
-                    .into(),
-            )],
+            vec![
+                self.settings_row(
+                    "CossI",
+                    Some("Cosmic AI coding workbench"),
+                    widget::button::standard("About")
+                        .on_press(Message::OpenAbout)
+                        .into(),
+                ),
+            ],
         );
 
-        let mut column = widget::column::with_capacity(10)
-            .spacing(18)
-            .padding(4);
+        let mut column = widget::column::with_capacity(10).spacing(18).padding(4);
+        // Plan / Build capability toggle.
+        {
+            let plan_active = !self.mode.is_build();
+            let build_active = self.mode.is_build();
+            column = column.push(
+                widget::container(
+                    widget::column::with_capacity(2)
+                        .spacing(6)
+                        .push(widget::text::heading("Mode").size(self.fs(14.0)))
+                        .push(
+                            widget::text(format!(
+                                "{} — {}",
+                                self.mode.label(),
+                                if build_active {
+                                    "full access inside the project"
+                                } else {
+                                    "read-only + approvals"
+                                }
+                            ))
+                            .size(self.fs(12.0)),
+                        )
+                        .push(
+                            widget::row::with_capacity(2)
+                                .spacing(6)
+                                .push(
+                                    if plan_active {
+                                        widget::button::suggested("Plan")
+                                    } else {
+                                        widget::button::standard("Plan")
+                                    }
+                                    .on_press(Message::SetMode(crate::skills::AppMode::Plan)),
+                                )
+                                .push(
+                                    if build_active {
+                                        widget::button::suggested("Build")
+                                    } else {
+                                        widget::button::standard("Build")
+                                    }
+                                    .on_press(Message::SetMode(crate::skills::AppMode::Build)),
+                                ),
+                        ),
+                )
+                .class(cosmic::style::Container::Card)
+                .padding(10)
+                .width(Length::Fill),
+            );
+        }
+
         // Surface config / database problems that used to be silently swallowed.
         for (title, error) in [
             ("Config error", &self.config_error),
@@ -5500,9 +5594,7 @@ fn key_handler(
 ) -> Option<Message> {
     use cosmic::iced::keyboard;
 
-    let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
-        key, modifiers, ..
-    }) = event
+    let cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event
     else {
         return None;
     };
@@ -5743,7 +5835,9 @@ fn collect_files(root: &Path) -> Vec<PathBuf> {
                 break;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            let Ok(kind) = entry.file_type() else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
             if kind.is_dir() {
                 if !crate::tree::skipped(&name) && !name.starts_with('.') {
                     stack.push(entry.path());
@@ -5833,7 +5927,6 @@ fn markdown_element<'a>(
     let element: Element<'a, String> = markdown::view(items, settings);
     element.map(Message::OpenLink)
 }
-
 
 fn is_attachable(path: &Path) -> bool {
     std::fs::metadata(path)

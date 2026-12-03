@@ -104,10 +104,7 @@ impl Tree {
                 Ok(read) => !read.filter_map(Result::ok).any(|item| {
                     let name = item.file_name().to_string_lossy().to_string();
                     !(name.starts_with('.') && name != ".gitignore")
-                        && !(item
-                            .file_type()
-                            .map(|kind| kind.is_dir())
-                            .unwrap_or(false)
+                        && !(item.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
                             && skipped(&name))
                 }),
                 Err(_) => true,

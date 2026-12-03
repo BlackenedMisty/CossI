@@ -8,6 +8,42 @@
 //! from `assistant.skills` (comma separated) and are injected into the system
 //! prompt so the model knows what it can rely on.
 
+/// App-level capability mode.
+///
+/// `Plan` = read-limited tools + approvals; `Build` = full access *inside the
+/// project root*. Root-containment, secret-deny, `prepare_*` validation, audit
+/// and pause/stop apply in BOTH modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AppMode {
+    #[default]
+    Plan,
+    Build,
+}
+
+impl AppMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plan => "Plan",
+            Self::Build => "Build",
+        }
+    }
+
+    pub fn is_build(self) -> bool {
+        matches!(self, Self::Build)
+    }
+}
+
+/// Read-only tools available in Plan mode (no writes / no commands / no git mutations).
+pub const READ_ONLY_TOOLS: &[&str] = &[
+    "file.read",
+    "dir.list",
+    "search.text",
+    "git.status",
+    "git.diff",
+    "rag.search",
+];
+
 /// Maximum tool-call rounds per user message before the loop stops.
 /// Keep in sync with the cap in `app::advance_tools`.
 pub const MAX_TOOL_ROUNDS: u32 = 5;
@@ -64,8 +100,15 @@ pub fn skills_section(extra_csv: &str) -> String {
     for skill in WORKING_SKILLS {
         names.push(format!("{} — {}", skill.name, skill.description));
     }
-    for extra in extra_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        if !names.iter().any(|n| n.starts_with(&format!("{extra} —")) || n == extra) {
+    for extra in extra_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !names
+            .iter()
+            .any(|n| n.starts_with(&format!("{extra} —")) || n == extra)
+        {
             names.push(format!("{extra} — user-added skill"));
         }
     }
@@ -92,13 +135,23 @@ pub fn loops_section(tool_names: &[String], tools_enabled: bool, allow_writes: b
     } else if tool_names.is_empty() {
         out.push_str("No tools are enabled.\n");
     } else {
-        out.push_str(&format!(
-            "Tools (working): {}\n",
-            tool_names.join(", ")
-        ));
+        out.push_str(&format!("Tools (working): {}\n", tool_names.join(", ")));
         if !allow_writes {
             out.push_str("Write/command tools are disabled for this assistant.\n");
         }
     }
     out.trim_end().to_string()
+}
+
+/// Render the current app mode + project root for the model.
+pub fn mode_section(mode: AppMode, project: &str) -> String {
+    match mode {
+        AppMode::Plan => format!(
+            "Mode: PLAN. Read-limited tools only ({}); no edits, no commands, no git mutations. Reads are permission-gated (asked once, then remembered); secret-like files stay denied. Output a plan; do not claim you changed anything. Project root: {project}; all paths stay inside it.",
+            READ_ONLY_TOOLS.join(", ")
+        ),
+        AppMode::Build => format!(
+            "Mode: BUILD. Full access INSIDE the project root {project}; nothing escapes it. Still: secret-like files stay denied; validated writes/commands; every action audited; pause/stop intact; explicit deny wins."
+        ),
+    }
 }

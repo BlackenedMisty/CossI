@@ -328,10 +328,7 @@ impl ActionPlan {
 }
 
 pub fn is_action_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "shell.exec" | "git.add" | "git.commit" | "git.push"
-    )
+    matches!(name, "shell.exec" | "git.add" | "git.commit" | "git.push")
 }
 
 /// Tools that change the project, the repository, or the remote.
@@ -486,11 +483,9 @@ pub fn prepare_action(root: &Path, name: &str, args: &Value) -> Result<ActionPla
 
             if remote.is_none() && branch.is_some() {
                 let value = branch.clone().unwrap_or_default();
-                let configured = git_read(
-                    &root_canon,
-                    &["config", &format!("branch.{value}.remote")],
-                )
-                .unwrap_or_default();
+                let configured =
+                    git_read(&root_canon, &["config", &format!("branch.{value}.remote")])
+                        .unwrap_or_default();
                 let resolved = if configured.trim().is_empty() {
                     "origin".to_string()
                 } else {
@@ -635,9 +630,7 @@ fn split_command(input: &str) -> Result<Vec<String>, String> {
                     ));
                 }
                 '$' if chars.get(index + 1) == Some(&'(') => {
-                    return Err(
-                        "command substitution is not supported; pass argv instead".into(),
-                    );
+                    return Err("command substitution is not supported; pass argv instead".into());
                 }
                 value if value.is_whitespace() => {
                     if started {
@@ -752,7 +745,9 @@ fn validate_branch(value: &str) -> Result<(), String> {
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || "._/-".contains(ch));
     if !allowed {
-        return Err(format!("branch name contains unsupported characters: {value}"));
+        return Err(format!(
+            "branch name contains unsupported characters: {value}"
+        ));
     }
     Ok(())
 }
@@ -832,18 +827,12 @@ pub async fn run_action(plan: ActionPlan) -> String {
                 }
             }
             Ok(Err(why)) => {
-                report.push_str(&format!(
-                    "error: could not run {} ({why})\n",
-                    step.program
-                ));
+                report.push_str(&format!("error: could not run {} ({why})\n", step.program));
                 failed = true;
                 break;
             }
             Err(_) => {
-                report.push_str(&format!(
-                    "error: timed out after {}s\n",
-                    plan.timeout_secs
-                ));
+                report.push_str(&format!("error: timed out after {}s\n", plan.timeout_secs));
                 failed = true;
                 break;
             }
@@ -1271,10 +1260,7 @@ fn git_status(root: &Path) -> Result<String, String> {
 
 /// File-level diff only; used while file contents require approval.
 pub fn git_diff_stat(root: &Path, args: &Value) -> Result<String, String> {
-    let staged = args
-        .get("staged")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
     let path = args
         .get("path")
         .and_then(Value::as_str)
@@ -1298,10 +1284,7 @@ pub fn git_diff_stat(root: &Path, args: &Value) -> Result<String, String> {
 }
 
 fn git_diff(root: &Path, args: &Value) -> Result<String, String> {
-    let staged = args
-        .get("staged")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
     let path = args
         .get("path")
         .and_then(Value::as_str)
@@ -1368,10 +1351,7 @@ mod tests {
     use std::process::Command;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "cossi-{tag}-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let path = std::env::temp_dir().join(format!("cossi-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();
         path
     }
@@ -1452,12 +1432,8 @@ mod tests {
         assert_eq!(plan.steps[0].args[0], "add");
         assert_eq!(plan.steps[1].args, vec!["commit", "-m", "second"]);
 
-        let plan = prepare_action(
-            &root,
-            "git.push",
-            &serde_json::json!({"remote": "origin"}),
-        )
-        .unwrap();
+        let plan =
+            prepare_action(&root, "git.push", &serde_json::json!({"remote": "origin"})).unwrap();
         assert_eq!(plan.steps[0].args, vec!["push", "origin", "master"]);
         assert!(plan.detail.contains("credential prompts are disabled"));
 
@@ -1507,12 +1483,8 @@ mod tests {
         git(&work, &["config", "user.email", "test@example.com"]);
         std::fs::write(work.join("a.txt"), "hello\n").unwrap();
 
-        let add = prepare_action(
-            &work,
-            "git.add",
-            &serde_json::json!({"paths": ["a.txt"]}),
-        )
-        .unwrap();
+        let add =
+            prepare_action(&work, "git.add", &serde_json::json!({"paths": ["a.txt"]})).unwrap();
         let out = run_action(add).await;
         assert!(out.starts_with("$ git add -- a.txt"), "{out}");
 
@@ -1553,10 +1525,7 @@ mod read_tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "cossi-read-{tag}-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let path = std::env::temp_dir().join(format!("cossi-read-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();
         path
     }
@@ -1565,8 +1534,11 @@ mod read_tests {
     fn prepare_read_does_not_leak_content_until_asked() {
         let root = temp_dir("plan");
         std::fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
-        let plan = prepare_read(&root, &serde_json::json!({"path": "a.txt", "reason": "test"}))
-            .unwrap();
+        let plan = prepare_read(
+            &root,
+            &serde_json::json!({"path": "a.txt", "reason": "test"}),
+        )
+        .unwrap();
         assert_eq!(plan.relative, "a.txt");
         assert_eq!(plan.reason, "test");
         let content = read_plan(&plan).unwrap();

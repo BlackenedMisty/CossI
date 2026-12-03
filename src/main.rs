@@ -11,11 +11,11 @@ mod ollama;
 mod permissions;
 mod rag;
 mod skills;
-mod tab;
 mod stt;
+mod tab;
 mod tools;
-mod voice;
 mod tree;
+mod voice;
 mod watcher;
 
 use clap::{Parser, Subcommand};
@@ -99,7 +99,12 @@ impl cosmic::app::CosmicFlags for Args {
     type Args = Vec<String>;
 
     fn action(&self) -> Option<&Self::SubCommand> {
-        self.command.as_ref()
+        match &self.command {
+            Some(command) => Some(command),
+            // Bare `cossi` / `cossi PATH`: forward `path` to a running instance
+            // so re-launching on a directory re-selects the project folder.
+            None => Some(&Command::Toggle),
+        }
     }
 
     fn args(&self) -> Vec<&str> {
@@ -177,7 +182,10 @@ fn main() -> cosmic::iced::Result {
                 });
                 return Ok(());
             }
-            Command::Say { text, voice: voice_name } => {
+            Command::Say {
+                text,
+                voice: voice_name,
+            } => {
                 let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
                 let voice_name = voice_name
                     .clone()
@@ -233,9 +241,9 @@ fn main() -> cosmic::iced::Result {
                 return Ok(());
             }
             Command::Index { path } => {
-                let root = path.clone().unwrap_or_else(|| {
-                    std::env::current_dir().unwrap_or_default()
-                });
+                let root = path
+                    .clone()
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                 let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
                 let endpoint = match config.embedding_lane {
                     1 => config.cpu_endpoint.clone(),
@@ -264,7 +272,11 @@ fn main() -> cosmic::iced::Result {
                 }
                 return Ok(());
             }
-            Command::Ask { prompt, model, lane } => {
+            Command::Ask {
+                prompt,
+                model,
+                lane,
+            } => {
                 let endpoint = match lane {
                     1 => config.cpu_endpoint.clone(),
                     2 => config.nas_endpoint.clone(),

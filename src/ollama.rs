@@ -242,7 +242,11 @@ pub fn pick_default_model(models: &[RemoteModel]) -> Option<String> {
 
     models
         .iter()
-        .find(|model| !AVOID.iter().any(|avoid| model.name.to_lowercase().contains(avoid)))
+        .find(|model| {
+            !AVOID
+                .iter()
+                .any(|avoid| model.name.to_lowercase().contains(avoid))
+        })
         .or_else(|| models.first())
         .map(|model| model.name.clone())
 }
@@ -322,15 +326,11 @@ pub fn service() -> impl futures::Stream<Item = Event> + Send + 'static {
                         if line.is_empty() {
                             continue;
                         }
-                        let Ok(value) =
-                            serde_json::from_str::<serde_json::Value>(line)
-                        else {
+                        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
                             continue;
                         };
 
-                        if let Some(error) =
-                            value.get("error").and_then(|error| error.as_str())
-                        {
+                        if let Some(error) = value.get("error").and_then(|error| error.as_str()) {
                             let _ = output.send(Event::Error(error.to_string())).await;
                             continue;
                         }
@@ -370,11 +370,7 @@ pub fn service() -> impl futures::Stream<Item = Event> + Send + 'static {
 
 /// Headless helper used by `cossi ask` so the transport can be verified
 /// without the GUI.
-pub async fn ask_streaming(
-    endpoint: String,
-    model: String,
-    prompt: String,
-) -> Result<(), String> {
+pub async fn ask_streaming(endpoint: String, model: String, prompt: String) -> Result<(), String> {
     let client = reqwest::Client::new();
     let body = serde_json::json!({
         "model": model,
@@ -391,7 +387,11 @@ pub async fn ask_streaming(
         .map_err(|why| why.to_string())?;
 
     if !response.status().is_success() {
-        return Err(format!("HTTP {}: {}", response.status(), response.text().await.unwrap_or_default()));
+        return Err(format!(
+            "HTTP {}: {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        ));
     }
 
     let mut stream = response.bytes_stream();
@@ -436,7 +436,11 @@ pub async fn ps(endpoint: String) -> Result<Vec<RunningModel>, String> {
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|why| why.to_string())?;
-    let response = client.get(url).send().await.map_err(|why| why.to_string())?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|why| why.to_string())?;
     if !response.status().is_success() {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();

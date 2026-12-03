@@ -12,8 +12,8 @@ const OVERLAP: usize = 200;
 const MAX_FILE_BYTES: u64 = 524_288;
 
 const EXTENSIONS: [&str; 20] = [
-    "rs", "go", "py", "js", "ts", "tsx", "jsx", "md", "json", "toml", "yaml", "yml", "css",
-    "html", "sh", "sql", "c", "h", "cpp", "java",
+    "rs", "go", "py", "js", "ts", "tsx", "jsx", "md", "json", "toml", "yaml", "yml", "css", "html",
+    "sh", "sql", "c", "h", "cpp", "java",
 ];
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -63,7 +63,8 @@ pub fn index_dir(root: &Path) -> Option<PathBuf> {
 
 pub fn load(root: &Path) -> Option<RagIndex> {
     let dir = index_dir(root)?;
-    let meta: Meta = serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).ok()?).ok()?;
+    let meta: Meta =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).ok()?).ok()?;
     let raw = std::fs::read(dir.join("vectors.bin")).ok()?;
     let mut vectors = Vec::with_capacity(meta.chunks);
     let stride = meta.dims * 4;
@@ -137,7 +138,10 @@ fn collect_chunks(root: &Path) -> (Vec<Chunk>, BTreeMap<String, String>) {
             .unwrap_or(path)
             .display()
             .to_string();
-        files.insert(relative.clone(), format!("{:x}", Sha256::digest(text.as_bytes())));
+        files.insert(
+            relative.clone(),
+            format!("{:x}", Sha256::digest(text.as_bytes())),
+        );
 
         let mut offset = 0;
         while offset < text.len() {
@@ -346,7 +350,10 @@ pub fn search_with(
             };
 
             let lower = index.chunks[slot].text.to_lowercase();
-            let hits = words.iter().filter(|word| lower.contains(word.as_str())).count();
+            let hits = words
+                .iter()
+                .filter(|word| lower.contains(word.as_str()))
+                .count();
             let boost = (hits as f32 * 0.04).min(0.24);
 
             (cosine + boost, slot)

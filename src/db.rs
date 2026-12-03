@@ -16,9 +16,14 @@ impl Db {
         let dir = dirs::data_dir()
             .ok_or_else(|| "no data directory available".to_string())?
             .join("cossi");
-        std::fs::create_dir_all(&dir).map_err(|why| format!("could not create data dir {}: {why}", dir.display()))?;
-        let conn = Connection::open(dir.join("cossi.db"))
-            .map_err(|why| format!("could not open database {}: {why}", dir.join("cossi.db").display()))?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|why| format!("could not create data dir {}: {why}", dir.display()))?;
+        let conn = Connection::open(dir.join("cossi.db")).map_err(|why| {
+            format!(
+                "could not open database {}: {why}",
+                dir.join("cossi.db").display()
+            )
+        })?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              CREATE TABLE IF NOT EXISTS messages (

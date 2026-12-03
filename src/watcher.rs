@@ -16,20 +16,18 @@ pub fn spawn(root: PathBuf) -> Option<FsWatcher> {
     let (tx, rx) = mpsc::channel::<()>();
     let tx = Mutex::new(tx);
 
-    let mut watcher = notify::recommended_watcher(
-        move |result: notify::Result<notify::Event>| {
-            let Ok(event) = result else { return };
-            if event.kind.is_modify()
-                || event.kind.is_create()
-                || event.kind.is_remove()
-                || matches!(event.kind, notify::EventKind::Any)
-            {
-                if let Ok(guard) = tx.lock() {
-                    let _ = guard.send(());
-                }
+    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+        let Ok(event) = result else { return };
+        if event.kind.is_modify()
+            || event.kind.is_create()
+            || event.kind.is_remove()
+            || matches!(event.kind, notify::EventKind::Any)
+        {
+            if let Ok(guard) = tx.lock() {
+                let _ = guard.send(());
             }
-        },
-    )
+        }
+    })
     .ok()?;
 
     watcher.watch(&root, RecursiveMode::Recursive).ok()?;

@@ -18,7 +18,9 @@ pub struct Doc {
 }
 
 pub enum Tab {
-    Code { doc: Doc },
+    Code {
+        doc: Doc,
+    },
     Image {
         path: PathBuf,
         handle: cosmic::widget::image::Handle,

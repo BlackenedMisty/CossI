@@ -6,10 +6,10 @@
 //! impossible on top of it. This editor owns its scroll: only visible rows are
 //! rendered, which keeps the gutter exact and large files cheap.
 
+use cosmic::Element;
 use cosmic::iced::keyboard;
 use cosmic::iced::{Color, Length};
 use cosmic::widget;
-use cosmic::Element;
 
 use crate::app::Message;
 
@@ -318,10 +318,7 @@ pub fn handle_key(
     rows: usize,
     chars_per_line: usize,
 ) -> bool {
-    let keyboard::Event::KeyPressed {
-        key, modifiers, ..
-    } = event
-    else {
+    let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
         return false;
     };
 
@@ -480,19 +477,40 @@ enum Token {
 fn tokenize(line: &str, extension: &str) -> Vec<(String, Token)> {
     let keywords: &[&str] = match extension {
         "rs" => &[
-            "fn", "let", "mut", "pub", "use", "mod", "struct", "enum", "impl", "trait",
-            "match", "if", "else", "for", "while", "loop", "return", "self", "Self",
-            "const", "static", "async", "await", "move", "where", "type", "dyn", "ref",
+            "fn", "let", "mut", "pub", "use", "mod", "struct", "enum", "impl", "trait", "match",
+            "if", "else", "for", "while", "loop", "return", "self", "Self", "const", "static",
+            "async", "await", "move", "where", "type", "dyn", "ref",
         ],
         "py" => &[
-            "def", "class", "import", "from", "return", "if", "elif", "else", "for",
-            "while", "with", "as", "try", "except", "finally", "lambda", "None", "True",
-            "False", "and", "or", "not", "in", "is", "pass", "raise", "yield",
+            "def", "class", "import", "from", "return", "if", "elif", "else", "for", "while",
+            "with", "as", "try", "except", "finally", "lambda", "None", "True", "False", "and",
+            "or", "not", "in", "is", "pass", "raise", "yield",
         ],
         "ts" | "tsx" | "js" | "jsx" => &[
-            "function", "const", "let", "var", "return", "if", "else", "for", "while",
-            "class", "import", "export", "from", "new", "await", "async", "interface",
-            "type", "extends", "implements", "public", "private", "default", "throw",
+            "function",
+            "const",
+            "let",
+            "var",
+            "return",
+            "if",
+            "else",
+            "for",
+            "while",
+            "class",
+            "import",
+            "export",
+            "from",
+            "new",
+            "await",
+            "async",
+            "interface",
+            "type",
+            "extends",
+            "implements",
+            "public",
+            "private",
+            "default",
+            "throw",
         ],
         _ => &[],
     };
@@ -539,9 +557,7 @@ fn tokenize(line: &str, extension: &str) -> Vec<(String, Token)> {
         }
         if character.is_alphanumeric() || character == '_' {
             let mut end = index;
-            while end < chars.len()
-                && (chars[end].is_alphanumeric() || chars[end] == '_')
-            {
+            while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
                 end += 1;
             }
             let word: String = chars[index..end].iter().collect();
@@ -631,10 +647,12 @@ pub fn view<'a>(
                     widget::container(widget::text(" "))
                         .width(Length::Fixed(1.0))
                         .height(Length::Fixed(line_height))
-                        .style(|theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
-                            background: Some(theme.cosmic().accent_color().into()),
-                            ..Default::default()
-                        }),
+                        .style(
+                            |theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                                background: Some(theme.cosmic().accent_color().into()),
+                                ..Default::default()
+                            },
+                        ),
                 );
                 if !after.is_empty() {
                     row = row.push(token_text(after, token, font_size, is_dark));
@@ -650,10 +668,12 @@ pub fn view<'a>(
                 widget::container(widget::text(" "))
                     .width(Length::Fixed(1.0))
                     .height(Length::Fixed(line_height))
-                    .style(|theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
-                        background: Some(theme.cosmic().accent_color().into()),
-                        ..Default::default()
-                    }),
+                    .style(
+                        |theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                            background: Some(theme.cosmic().accent_color().into()),
+                            ..Default::default()
+                        },
+                    ),
             );
         }
 
@@ -715,4 +735,3 @@ fn token_text(
     }
     element.into()
 }
-

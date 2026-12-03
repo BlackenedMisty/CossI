@@ -2,9 +2,7 @@
 
 //! Persistent application configuration backed by `cosmic-config`.
 
-use cosmic::cosmic_config::{
-    self, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry,
-};
+use cosmic::cosmic_config::{self, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -200,6 +198,8 @@ pub struct Config {
     pub auto_speak: bool,
     pub voice_name: String,
     pub voice_speed: f32,
+    /// App capability mode: Plan (read-only + approvals) or Build (full access in-project).
+    pub mode: crate::skills::AppMode,
 }
 
 impl Default for Config {
@@ -254,6 +254,7 @@ impl Default for Config {
             auto_speak: false,
             voice_name: "af_heart".into(),
             voice_speed: 1.0,
+            mode: crate::skills::AppMode::Plan,
         }
     }
 }
