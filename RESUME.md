@@ -15,13 +15,19 @@ cargo run -- /path/to/project      # or ./target/debug/cossi /path
 Launcher installed at `~/.local/bin/cossi` (already on PATH via `.bashrc`/`.profile`):
 
 ```bash
-cossi                       # open the last project, detached
-cossi /path/to/project      # open a specific project
+cossi                         # open the current folder, like `code .`
+cossi /path/to/project        # open a specific project
 cossi index /path/to/project  # CLI subcommands stay in the terminal
+cossi quit                    # stop the running instance
 ```
 
 It logs to `~/.local/state/cossi/app.log`, prefers `target/release/cossi` when one exists,
 and falls back to the debug binary. Override the checkout with `COSSI_ROOT`.
+
+If an instance is already running, the launcher raises it with `_NET_ACTIVE_WINDOW`
+(pager source, so KWin honours it) and restores it if minimized. If the running
+instance is attached to another project, it prints that path and asks for `cossi quit`
+first instead of silently reusing the wrong workspace.
 
 Useful commands:
 
