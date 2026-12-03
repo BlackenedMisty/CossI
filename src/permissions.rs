@@ -36,6 +36,16 @@ pub const DEFAULT_GLOBAL: &str = r#"{
 }
 "#;
 
+const SECRET_GLOBS: [&str; 7] = [
+    "**/.env",
+    "**/.env.*",
+    "**/*.key",
+    "**/*.pem",
+    "**/*.p12",
+    "**/id_rsa*",
+    "**/credentials*",
+];
+
 pub const DEFAULT_PROJECT: &str = r#"{
   "version": 1,
   "permission": {},
@@ -307,7 +317,7 @@ impl Permissions {
     pub fn safe_defaults() -> Self {
         let read = Rules {
             default: Policy::Ask,
-            globs: ["**/.env", "**/.env.*", "**/*.key", "**/*.pem", "**/*.p12", "**/id_rsa*", "**/credentials*"]
+            globs: SECRET_GLOBS
                 .into_iter()
                 .map(|glob| (glob.to_string(), Policy::Deny))
                 .collect(),
@@ -416,8 +426,15 @@ impl Store {
         // With no explicit read block, keep the safe defaults so secret-like
         // files stay denied even before the first permissions file exists.
         let read = match merged.read {
-            Some(rules) => RuleSet::compile(&rules)
-                .unwrap_or_else(|_| Permissions::safe_defaults().read),
+            Some(mut rules) => {
+                for glob in SECRET_GLOBS {
+                    if !rules.globs.iter().any(|(existing, _)| existing == glob) {
+                        rules.globs.push((glob.to_string(), Policy::Deny));
+                    }
+                }
+                RuleSet::compile(&rules)
+                    .unwrap_or_else(|_| Permissions::safe_defaults().read)
+            }
             None => Permissions::safe_defaults().read,
         };
         Permissions {
@@ -563,6 +580,28 @@ mod tests {
         let permissions = store.effective(None);
         assert_eq!(permissions.read.decide(".env"), Policy::Deny);
         assert_eq!(permissions.read.decide("src/app.rs"), Policy::Ask);
+    }
+
+    #[test]
+    fn assistant_blocks_cannot_drop_secret_denials() {
+        let store = Store {
+            global_path: PathBuf::from("g"),
+            project_path: None,
+            global_exists: true,
+            project_exists: false,
+            error: None,
+            global: Some(
+                serde_json::from_str(
+                    r#"{"assistants": {"cossi": {"read": {"docs/**": "allow"}}}}"#,
+                )
+                .unwrap(),
+            ),
+            project: None,
+        };
+        let permissions = store.effective(Some("cossi"));
+        assert_eq!(permissions.read.decide("docs/a.md"), Policy::Allow);
+        assert_eq!(permissions.read.decide(".env"), Policy::Deny);
+        assert_eq!(permissions.read.decide("src/a.rs"), Policy::Ask);
     }
 
     #[test]
