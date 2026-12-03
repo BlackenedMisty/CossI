@@ -12,6 +12,17 @@ cd /opt/dev/CossI
 cargo run -- /path/to/project      # or ./target/debug/cossi /path
 ```
 
+Launcher installed at `~/.local/bin/cossi` (already on PATH via `.bashrc`/`.profile`):
+
+```bash
+cossi                       # open the last project, detached
+cossi /path/to/project      # open a specific project
+cossi index /path/to/project  # CLI subcommands stay in the terminal
+```
+
+It logs to `~/.local/state/cossi/app.log`, prefers `target/release/cossi` when one exists,
+and falls back to the debug binary. Override the checkout with `COSSI_ROOT`.
+
 Useful commands:
 
 ```bash
