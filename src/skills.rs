@@ -44,6 +44,9 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "rag.search",
     "knowledge.search",
     "knowledge.get",
+    "web.search",
+    "web.fetch",
+    "system.check",
 ];
 
 /// Maximum tool-call rounds per user message before the loop stops.
@@ -81,6 +84,14 @@ pub const WORKING_SKILLS: &[Skill] = &[
     Skill {
         name: "knowledge",
         description: "Search/fetch the agent knowledge base (knowledge.search, knowledge.get): system knowledge, skills, NAS/POP, plans.md. Check this BEFORE asking the owner.",
+    },
+    Skill {
+        name: "web",
+        description: "Normal web search (web.search via DuckDuckGo), fetch a page (web.fetch), study sites (web.crawl / gpt-crawler skill). Search the internet for why something is failing before asking.",
+    },
+    Skill {
+        name: "system",
+        description: "Hard-coded system.check: scan ports + loaded Ollama models before starting/loading anything, so NAS/POP is not overloaded and ports are not overwritten.",
     },
 ];
 

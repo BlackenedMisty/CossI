@@ -55,10 +55,22 @@ impl Db {
         )
         .map_err(|why| format!("could not initialise database: {why}"))?;
         // Migrations for existing databases (ignore "duplicate column" errors).
-        let _ = conn.execute("ALTER TABLE assistants ADD COLUMN fallback_lane INTEGER", []);
-        let _ = conn.execute("ALTER TABLE assistants ADD COLUMN model_locked INTEGER NOT NULL DEFAULT 0", []);
-        let _ = conn.execute("ALTER TABLE assistants ADD COLUMN knowledge_paths TEXT NOT NULL DEFAULT ''", []);
-        let _ = conn.execute("ALTER TABLE assistants ADD COLUMN init_files TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute(
+            "ALTER TABLE assistants ADD COLUMN fallback_lane INTEGER",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE assistants ADD COLUMN model_locked INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE assistants ADD COLUMN knowledge_paths TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE assistants ADD COLUMN init_files TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         Ok(Self { conn })
     }
 
@@ -206,5 +218,8 @@ pub fn project_key(path: &PathBuf) -> String {
 }
 
 fn parse_csv(s: String) -> Vec<String> {
-    s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+    s.split(',')
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect()
 }

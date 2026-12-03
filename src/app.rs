@@ -101,6 +101,7 @@ pub struct AppModel {
     cursor: (usize, usize),
     rag: Option<rag::RagIndex>,
     knowledge: Option<rag::RagIndex>,
+    last_action_tool: Option<String>,
     index_job: Option<u64>,
     speaking: Option<std::process::Child>,
     tts_busy: bool,
@@ -152,6 +153,7 @@ pub enum Select {
     Policy,
     Model,
     Mode,
+    AssistantFallbackLane,
 }
 
 struct PendingTools {
@@ -546,6 +548,7 @@ impl cosmic::Application for AppModel {
             cursor: (1, 1),
             rag: None,
             knowledge: None,
+            last_action_tool: None,
             index_job: None,
             speaking: None,
             tts_busy: false,
@@ -1242,9 +1245,16 @@ impl cosmic::Application for AppModel {
                         roots.extend(sources.into_iter().map(std::path::PathBuf::from));
                         let mut acc: Option<rag::RagIndex> = None;
                         for root in roots {
-                            if !root.exists() { continue; }
+                            if !root.exists() {
+                                continue;
+                            }
                             match rag::build(root, endpoint.clone(), model.clone(), false).await {
-                                Ok(index) => { acc = Some(match acc { None => index, Some(a) => merge_rag(a, index) }); }
+                                Ok(index) => {
+                                    acc = Some(match acc {
+                                        None => index,
+                                        Some(a) => merge_rag(a, index),
+                                    });
+                                }
                                 Err(_) => {}
                             }
                         }
@@ -1254,16 +1264,18 @@ impl cosmic::Application for AppModel {
                         Ok(index) => Message::KnowledgeBuilt(Ok(index)),
                         Err(why) => Message::KnowledgeBuilt(Err(why)),
                     },
-                ).map(cosmic::Action::App);
+                )
+                .map(cosmic::Action::App);
                 return Task::batch([toast, build]);
             }
 
-            Message::KnowledgeBuilt(result) => {
-                match result {
-                    Ok(index) => { self.knowledge = Some(index); self.toast("Knowledge embeddings ready") }
-                    Err(why) => self.toast(format!("Knowledge build failed: {why}")),
+            Message::KnowledgeBuilt(result) => match result {
+                Ok(index) => {
+                    self.knowledge = Some(index);
+                    self.toast("Knowledge embeddings ready")
                 }
-            }
+                Err(why) => self.toast(format!("Knowledge build failed: {why}")),
+            },
 
             Message::SetProject(path) => {
                 self.set_project(path);
@@ -2681,6 +2693,7 @@ impl cosmic::Application for AppModel {
                     }
                     Some(Approval::Action(plan)) => {
                         let label = plan.tool.clone();
+                        self.last_action_tool = Some(label.clone());
                         // Remember exec vs git approval in global config.
                         let key = match label.as_str() {
                             "shell.exec" => "exec",
@@ -2739,7 +2752,18 @@ impl cosmic::Application for AppModel {
                 None => Task::none(),
             },
 
-            Message::ActionDone(result) => self.finish_tool(result),
+            Message::ActionDone(result) => {
+                let tool = self.last_action_tool.take();
+                let task = self.finish_tool(result);
+                // git.commit / git.add / git.push -> update embeddings too.
+                if let Some(tool) = tool
+                    && matches!(tool.as_str(), "git.commit" | "git.add" | "git.push")
+                {
+                    let reindex = self.update(Message::IndexProject);
+                    return Task::batch([task, reindex]);
+                }
+                task
+            }
 
             Message::ChatDone => {
                 self.streaming = false;
@@ -2915,6 +2939,15 @@ impl cosmic::Application for AppModel {
                         return self.update(Message::SetEmbeddingLane(index));
                     }
                     Some(Select::Model) => return self.update(Message::SetModel(index)),
+                    Some(Select::AssistantFallbackLane) => {
+                        let lane = match index {
+                            1 => Some(0),
+                            2 => Some(1),
+                            3 => Some(2),
+                            _ => None,
+                        };
+                        return self.update(Message::AssistantFallbackLane(lane));
+                    }
                     Some(Select::Mode) => {
                         let mode = if index == 1 {
                             crate::skills::AppMode::Build
@@ -3033,14 +3066,14 @@ impl cosmic::Application for AppModel {
                 let (lane, model, num_ctx, temperature, top_p) =
                     if let Some(assistant) = self.assistant() {
                         (
-                            assistant.lane.min(2),
+                            self.active_lane(),
                             assistant.model.clone(),
                             assistant.num_ctx.max(4096),
                             assistant.temperature,
                             assistant.top_p,
                         )
                     } else {
-                        (self.chat_lane, fallback_model, 32768, 0.8, 0.9)
+                        (self.active_lane(), fallback_model, 32768, 0.8, 0.9)
                     };
 
                 self.composer.clear();
@@ -3083,7 +3116,6 @@ impl cosmic::Application for AppModel {
 
                 self.wire = wire.clone();
                 self.tool_rounds = 0;
-                let lane = self.active_lane();
 
                 let definitions = self.tool_definitions();
 
@@ -3416,7 +3448,7 @@ impl AppModel {
                 );
             }
 
-            if !self.mode.is_build() && tools::is_gated_tool(&name) {
+            if !self.mode.is_build() && !crate::skills::READ_ONLY_TOOLS.contains(&name.as_str()) {
                 return self.finish_tool(format!(
                     "error: tool `{name}` is not available in Plan mode; switch to Build to make changes"
                 ));
@@ -3569,6 +3601,7 @@ impl AppModel {
                             _ => self.permissions.git == PermPolicy::Allow,
                         };
                         if allowed {
+                            self.last_action_tool = Some(name.clone());
                             return Task::perform(tools::run_action(plan), Message::ActionDone)
                                 .map(cosmic::Action::App);
                         }
@@ -3581,6 +3614,18 @@ impl AppModel {
                 }
             }
 
+            // Global tools (no project root needed).
+            if matches!(
+                name.as_str(),
+                "web.search" | "web.fetch" | "web.crawl" | "system.check"
+            ) {
+                return self.finish_tool(tools::execute(
+                    &self.project.clone().unwrap_or_default(),
+                    &name,
+                    &args,
+                ));
+            }
+
             let result = if name == "rag.search" {
                 self.rag_search(&args)
             } else if name == "knowledge.search" {
@@ -3588,7 +3633,10 @@ impl AppModel {
             } else if name == "knowledge.get" {
                 // Fetch a knowledge doc; contained to project unless it's a
                 // system-knowledge path already inside the knowledge index.
-                let path = args.get("path").and_then(serde_json::Value::as_str).unwrap_or("");
+                let path = args
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
                 let root = self.project.clone().unwrap_or_default();
                 tools::execute(&root, "file.read", &serde_json::json!({"path": path}))
             } else {
@@ -4883,13 +4931,26 @@ impl AppModel {
             v.extend(a.knowledge_paths.clone());
         }
         if let Ok(home) = std::env::var("HOME") {
-            v.push(format!("{home}/dev/playground/apps"));
+            // Curated sublist — NOT all ~900 skills, NOT 3JS/3dApps (left for later).
+            for sub in [
+                "coder",
+                "manager",
+                "manager-web",
+                "media_gen",
+                "multi_chat",
+                "talk2me",
+                "vstudio",
+            ] {
+                v.push(format!("{home}/dev/playground/apps/{sub}"));
+            }
             v.push(format!("{home}/dev/playground/apps2"));
-            v.push(format!("{home}/dev/playground/3JS"));
+            v.push(format!("{home}/dev/playground/apps2/docs"));
+            v.push(format!("{home}/dev/playground/apps2/skills"));
             v.push(format!("{home}/dev/playground/scripts"));
-            v.push(format!("{home}/dev/playground/apps/3dApps"));
+            v.push(format!("{home}/dev/playground/docs"));
             v.push(format!("{home}/.opencode/plan"));
             v.push(format!("{home}/.claude/skills"));
+            v.push(format!("{home}/.config/opencode/skills"));
             v.push(format!("{home}/Applications/gpt-crawler-main"));
         }
         v
@@ -4897,29 +4958,57 @@ impl AppModel {
 
     /// `knowledge.search`: search the system-knowledge index, fall back to project rag.
     fn knowledge_search(&self, args: &serde_json::Value) -> String {
-        let query = args.get("query").and_then(serde_json::Value::as_str).unwrap_or("");
-        if query.is_empty() { return "error: query is required".into(); }
-        let k = args.get("top_k").and_then(serde_json::Value::as_u64).unwrap_or(4).clamp(1, 10) as usize;
-        let vector = match rag::embed_blocking(&self.embedding_endpoint(), &self.embedding_model(), query) {
-            Ok(v) => v,
-            Err(why) => return format!("error: embedding failed ({why})"),
-        };
+        let query = args
+            .get("query")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if query.is_empty() {
+            return "error: query is required".into();
+        }
+        let k = args
+            .get("top_k")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(4)
+            .clamp(1, 10) as usize;
+        let vector =
+            match rag::embed_blocking(&self.embedding_endpoint(), &self.embedding_model(), query) {
+                Ok(v) => v,
+                Err(why) => return format!("error: embedding failed ({why})"),
+            };
         let mut out = String::new();
         // knowledge base first
         if let Some(index) = &self.knowledge {
             for (score, slot) in rag::search_with(index, &vector, query, k) {
                 let c = &index.chunks[slot];
-                out.push_str(&format!("[kb] {}:{}-{} ({score:.2})\n{}\n\n", c.path, c.start_line, c.end_line, c.text.chars().take(600).collect::<String>()));
+                out.push_str(&format!(
+                    "[kb] {}:{}-{} ({score:.2})\n{}\n\n",
+                    c.path,
+                    c.start_line,
+                    c.end_line,
+                    c.text.chars().take(600).collect::<String>()
+                ));
             }
         }
         // then project rag
-        if out.is_empty() && let Some(index) = &self.rag {
+        if out.is_empty()
+            && let Some(index) = &self.rag
+        {
             for (score, slot) in rag::search_with(index, &vector, query, k) {
                 let c = &index.chunks[slot];
-                out.push_str(&format!("[project] {}:{}-{} ({score:.2})\n{}\n\n", c.path, c.start_line, c.end_line, c.text.chars().take(600).collect::<String>()));
+                out.push_str(&format!(
+                    "[project] {}:{}-{} ({score:.2})\n{}\n\n",
+                    c.path,
+                    c.start_line,
+                    c.end_line,
+                    c.text.chars().take(600).collect::<String>()
+                ));
             }
         }
-        if out.is_empty() { "no matches".into() } else { out }
+        if out.is_empty() {
+            "no matches".into()
+        } else {
+            out
+        }
     }
 
     /// Re-select the project root (e.g. single-instance relaunch on a directory).
@@ -5451,6 +5540,15 @@ impl AppModel {
         }
         assistant_rows.push(
             self.settings_row_owned(
+                "Unload assistant".to_string(),
+                Some("Clears this assistant's running conversation (only on unload)".to_string()),
+                widget::button::destructive("Unload")
+                    .on_press(Message::UnloadAssistant)
+                    .into(),
+            ),
+        );
+        assistant_rows.push(
+            self.settings_row_owned(
                 "New assistant".to_string(),
                 Some("Name, model, parameters, skills, voice and tools".to_string()),
                 widget::button::standard("New")
@@ -5501,6 +5599,15 @@ impl AppModel {
                     Select::AssistantLane,
                     vec!["GPU".into(), "CPU".into(), "NAS".into()],
                     lane_index,
+                ),
+            ));
+            assistant_rows.push(self.settings_row_owned(
+                "Fallback lane".to_string(),
+                Some("Where this locked model runs if the primary lane is offline (e.g. NAS busy -> local)".to_string()),
+                self.select(
+                    Select::AssistantFallbackLane,
+                    vec!["None".to_string(), "GPU".to_string(), "CPU".to_string(), "NAS".to_string()],
+                    draft.fallback_lane.map(|l| l.min(2) + 1).unwrap_or(0),
                 ),
             ));
             assistant_rows.push(self.settings_row_owned(
@@ -5823,10 +5930,17 @@ impl AppModel {
 /// Parse "add this as a cmd ..." intents from the composer.
 fn parse_add_cmd(text: &str) -> Option<String> {
     let lower = text.to_lowercase();
-    let triggers = ["add this as a cmd", "add as cmd", "add this as a command", "add as command"];
+    let triggers = [
+        "add this as a cmd",
+        "add as cmd",
+        "add this as a command",
+        "add as command",
+    ];
     for trigger in triggers {
         if let Some(idx) = lower.find(trigger) {
-            let rest = text[idx + trigger.len()..].trim_start_matches([':', ' ', ',', '-']).trim();
+            let rest = text[idx + trigger.len()..]
+                .trim_start_matches([':', ' ', ',', '-'])
+                .trim();
             if !rest.is_empty() {
                 return Some(rest.to_string());
             }

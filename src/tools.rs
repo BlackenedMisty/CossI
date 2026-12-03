@@ -203,6 +203,62 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "web.search",
+                "description": "Normal web search via DuckDuckGo (Instant Answer API). Use to find out why something is failing, look up docs, before asking the owner. Returns titles, URLs and snippets.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Search query"},
+                        "limit": {"type": "integer", "description": "Max results 1-10 (default 5)"}
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "web.fetch",
+                "description": "Fetch a web page (http/https) and return its text, truncated. Use after web.search to read a specific page.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Absolute http(s) URL"}
+                    },
+                    "required": ["url"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "web.crawl",
+                "description": "Study a site: shallow same-host crawl, extracting page text into the knowledge base (gpt-crawler skill for deeper crawls). Build mode only. Returns paths of saved knowledge docs.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Starting http(s) URL"},
+                        "max_pages": {"type": "integer", "description": "Max pages 1-20 (default 5)"}
+                    },
+                    "required": ["url"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "system.check",
+                "description": "Hard-coded system check: scan known ports (ollama/ComfyUI/DAZ/apps2) and list loaded Ollama models per lane. Call BEFORE starting/loading models to avoid overloading NAS/POP and overwriting ports.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "rag.search",
                 "description": "Semantic search over the project index. Returns file locations only while file reads are gated; use file.read to open a hit.",
                 "parameters": {
@@ -1098,6 +1154,10 @@ pub fn execute(root: &Path, name: &str, args: &Value) -> String {
         "search.text" => search_text(root, args),
         "git.status" => git_status(root),
         "git.diff" => git_diff(root, args),
+        "web.search" => web_search(args),
+        "web.fetch" => web_fetch(args),
+        "web.crawl" => web_crawl(args),
+        "system.check" => system_check(args),
         other => Err(format!("unknown tool: {other}")),
     };
 
@@ -1105,6 +1165,306 @@ pub fn execute(root: &Path, name: &str, args: &Value) -> String {
         Ok(text) => truncate(text),
         Err(why) => format!("error: {why}"),
     }
+}
+
+fn http_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent("CossI/0.1 (local coding assistant)")
+        .build()
+        .map_err(|why| format!("could not build http client: {why}"))
+}
+
+fn plain_text(html: &str) -> String {
+    let mut s = html.to_string();
+    for tag in ["script", "style", "noscript"] {
+        loop {
+            let lower = s.to_lowercase();
+            let Some(start) = lower.find(&format!("<{tag}")) else {
+                break;
+            };
+            let Some(open) = lower[start..].find('>') else {
+                break;
+            };
+            let body = start + open + 1;
+            let Some(close) = lower[body..].find(&format!("</{tag}")) else {
+                break;
+            };
+            let end = (body + close + tag.len() + 3).min(s.len());
+            s.replace_range(start..end, "");
+        }
+    }
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push('\n');
+            }
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn safe_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw).map_err(|why| format!("invalid url: {why}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("only http/https urls are allowed".into());
+    }
+    Ok(url)
+}
+
+/// DuckDuckGo "normal search" (Instant Answer API — real values, no scraping).
+fn web_search(args: &Value) -> Result<String, String> {
+    let q = args
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if q.is_empty() {
+        return Err("query is required".into());
+    }
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 10) as usize;
+    let url = reqwest::Url::parse_with_params(
+        "https://api.duckduckgo.com/",
+        &[
+            ("q", q),
+            ("format", "json"),
+            ("no_html", "1"),
+            ("skip_disambig", "1"),
+        ],
+    )
+    .map_err(|why| format!("bad search url: {why}"))?;
+    let v: serde_json::Value = http_client()?
+        .get(url)
+        .send()
+        .map_err(|why| format!("search request failed: {why}"))?
+        .json()
+        .map_err(|why| format!("search response invalid: {why}"))?;
+    let mut out = format!("web.search (DuckDuckGo): {q}\n");
+    let heading = v.get("Heading").and_then(Value::as_str).unwrap_or("");
+    let abstract_text = v.get("AbstractText").and_then(Value::as_str).unwrap_or("");
+    let abstract_url = v.get("AbstractURL").and_then(Value::as_str).unwrap_or("");
+    if !abstract_text.is_empty() {
+        out.push_str(&format!("- {heading}: {abstract_text} {abstract_url}\n"));
+    }
+    let mut n = 0usize;
+    if let Some(topics) = v.get("RelatedTopics").and_then(Value::as_array) {
+        for t in topics {
+            if n >= limit {
+                break;
+            }
+            let text = t.get("Text").and_then(Value::as_str).unwrap_or("");
+            let first_url = t.get("FirstURL").and_then(Value::as_str).unwrap_or("");
+            if text.is_empty() && first_url.is_empty() {
+                continue;
+            }
+            if let Some(sub) = t.get("Topics").and_then(Value::as_array) {
+                for st in sub {
+                    if n >= limit {
+                        break;
+                    }
+                    let st_text = st.get("Text").and_then(Value::as_str).unwrap_or("");
+                    let st_url = st.get("FirstURL").and_then(Value::as_str).unwrap_or("");
+                    if !st_text.is_empty() || !st_url.is_empty() {
+                        out.push_str(&format!("- {st_text} {st_url}\n"));
+                        n += 1;
+                    }
+                }
+                continue;
+            }
+            out.push_str(&format!("- {text} {first_url}\n"));
+            n += 1;
+        }
+    }
+    if n == 0 && abstract_text.is_empty() {
+        out.push_str("no instant-answer results; use web.fetch on a docs URL or web.crawl to study a site.\n");
+    }
+    Ok(out)
+}
+
+fn web_fetch(args: &Value) -> Result<String, String> {
+    let raw = args.get("url").and_then(Value::as_str).unwrap_or("");
+    if raw.is_empty() {
+        return Err("url is required".into());
+    }
+    let url = safe_url(raw)?;
+    let resp = http_client()?
+        .get(url.clone())
+        .send()
+        .map_err(|why| format!("fetch {url} failed: {why}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .map_err(|why| format!("read {url} failed: {why}"))?;
+    let text = plain_text(&body);
+    let mut cut = 8000.min(text.len());
+    while !text.is_char_boundary(cut) && cut > 0 {
+        cut -= 1;
+    }
+    Ok(format!("{} — HTTP {}\n{}\n", url, status, &text[..cut]))
+}
+
+/// Shallow same-host crawl -> knowledge docs (gpt-crawler skill for heavy crawls).
+fn web_crawl(args: &Value) -> Result<String, String> {
+    let raw = args.get("url").and_then(Value::as_str).unwrap_or("");
+    if raw.is_empty() {
+        return Err("url is required".into());
+    }
+    let start = safe_url(raw)?;
+    let host = start.host_str().unwrap_or("").to_string();
+    if host.is_empty() {
+        return Err("url has no host".into());
+    }
+    let max = args
+        .get("max_pages")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 20) as usize;
+    let dir = dirs::data_dir()
+        .map(|d| d.join("cossi").join("knowledge").join("crawls"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".cossi-knowledge/crawls"));
+    std::fs::create_dir_all(&dir).map_err(|why| format!("knowledge dir: {why}"))?;
+    let client = http_client()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = vec![start.clone()];
+    let mut saved = Vec::new();
+    while let Some(url) = queue.pop() {
+        if seen.len() >= max {
+            break;
+        }
+        let key = url.to_string();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let body = match client.get(url.clone()).send().and_then(|r| r.text()) {
+            Ok(b) => b,
+            Err(why) => {
+                saved.push(format!("- {url} FAILED: {why}"));
+                continue;
+            }
+        };
+        let mut slug: String = url
+            .path()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        if slug.is_empty() {
+            slug = "index".into();
+        }
+        let file = dir.join(format!(
+            "{}-{}.md",
+            host.replace('.', "_"),
+            &slug[..slug.len().min(40)]
+        ));
+        let text = plain_text(&body);
+        let _ = std::fs::write(&file, format!("# {}\n\n{}\n", url, text));
+        saved.push(format!(
+            "- {url} -> {} ({} chars)",
+            file.display(),
+            text.len()
+        ));
+        // collect same-host links
+        for part in body.split("href=\"").skip(1) {
+            let Some(end) = part.find('"') else { continue };
+            let href = &part[..end];
+            if let Ok(next) = url.join(href)
+                && next.host_str() == Some(host.as_str())
+                && !seen.contains(&next.to_string())
+            {
+                queue.push(next);
+            }
+        }
+    }
+    Ok(format!(
+        "web.crawl studied {} page(s) on {host} (gpt-crawler skill available for deep crawls):\n{}",
+        seen.len(),
+        saved.join("\n")
+    ))
+}
+
+/// Hard-coded system check: ports + loaded models. Call before loading/starting models.
+fn system_check(_args: &Value) -> Result<String, String> {
+    use std::net::{SocketAddr, TcpStream};
+    let ports: &[(&str, u16)] = &[
+        ("ollama-nas (10.0.0.10)", 11434),
+        ("ollama-pop-gpu", 11436),
+        ("ollama-pop-cpu", 11437),
+        ("comfyui-nas", 17864),
+        ("daz6 script server", 18811),
+        ("daz4 script server", 18812),
+        ("nas model registry", 5001),
+        ("nas docker registry", 5000),
+        ("apps2 backend", 8100),
+        ("apps2 frontend", 5090),
+        ("apps2 postgres", 5433),
+    ];
+    let mut out = String::from("system.check — ports (don't overwrite; scan before starting):\n");
+    for (label, port) in ports {
+        let addrs: Vec<SocketAddr> =
+            if *port == 11434 || *port == 17864 || *port == 5001 || *port == 5000 {
+                vec![SocketAddr::from(([10, 0, 0, 10], *port))]
+            } else {
+                vec![SocketAddr::from(([127, 0, 0, 1], *port))]
+            };
+        let open = addrs
+            .iter()
+            .any(|a| TcpStream::connect_timeout(a, std::time::Duration::from_millis(200)).is_ok());
+        out.push_str(&format!(
+            "- {label}: {port} {}\n",
+            if open {
+                "OPEN (already in use — do NOT rebind)"
+            } else {
+                "closed"
+            }
+        ));
+    }
+    out.push_str("\nsystem.check — loaded Ollama models (don't stack a 36B; unload first):\n");
+    let client = http_client()?;
+    let lanes: &[(&str, &str)] = &[
+        ("pop-gpu", "http://127.0.0.1:11436"),
+        ("pop-cpu", "http://127.0.0.1:11437"),
+        ("nas", "http://10.0.0.10:11434"),
+    ];
+    for (label, endpoint) in lanes {
+        let url = format!("{}/api/ps", endpoint);
+        match client.get(&url).send() {
+            Ok(resp) => match resp.json::<serde_json::Value>() {
+                Ok(v) => {
+                    let models = v
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if models.is_empty() {
+                        out.push_str(&format!("- {label}: no models loaded\n"));
+                    }
+                    for m in models {
+                        let name = m.get("name").and_then(Value::as_str).unwrap_or("?");
+                        let vram =
+                            m.get("size_vram").and_then(Value::as_u64).unwrap_or(0) / 1_073_741_824;
+                        out.push_str(&format!("- {label}: {name} ({vram} GB VRAM)\n"));
+                        if vram >= 20 {
+                            out.push_str(
+                                "  !! large model resident: unload before loading another\n",
+                            );
+                        }
+                    }
+                }
+                Err(why) => out.push_str(&format!("- {label}: /api/ps unreadable ({why})\n")),
+            },
+            Err(why) => out.push_str(&format!("- {label}: offline ({why})\n")),
+        }
+    }
+    Ok(out)
 }
 
 fn truncate(text: String) -> String {
@@ -1546,6 +1906,27 @@ mod tests {
             .status()
             .unwrap();
         assert!(check.success(), "remote has no master branch");
+    }
+}
+
+#[cfg(test)]
+mod web_tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_strips_scripts_and_tags() {
+        let html = "<html><script>bad()</script><body><h1>Hello</h1><p>World &amp; friends</p></body></html>";
+        let text = plain_text(html);
+        assert!(text.contains("Hello"));
+        assert!(text.contains("World"));
+        assert!(!text.contains("bad()"));
+    }
+
+    #[test]
+    fn safe_url_rejects_non_http() {
+        assert!(safe_url("file:///etc/passwd").is_err());
+        assert!(safe_url("ftp://example.com").is_err());
+        assert!(safe_url("https://example.com/x").is_ok());
     }
 }
 
