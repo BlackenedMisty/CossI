@@ -42,6 +42,8 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "git.status",
     "git.diff",
     "rag.search",
+    "knowledge.search",
+    "knowledge.get",
 ];
 
 /// Maximum tool-call rounds per user message before the loop stops.
@@ -75,6 +77,10 @@ pub const WORKING_SKILLS: &[Skill] = &[
     Skill {
         name: "research",
         description: "Search the local project index (rag.search); returns locations, or snippets when content search is allowed.",
+    },
+    Skill {
+        name: "knowledge",
+        description: "Search/fetch the agent knowledge base (knowledge.search, knowledge.get): system knowledge, skills, NAS/POP, plans.md. Check this BEFORE asking the owner.",
     },
 ];
 

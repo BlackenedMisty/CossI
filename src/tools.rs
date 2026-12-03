@@ -174,6 +174,35 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "knowledge.search",
+                "description": "Search the agent knowledge base (system knowledge, skills, NAS/POP setup, plans.md, embeddings) AND project knowledge. Use this before telling the owner you can't do something or asking them. Returns locations/snippets.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "What you need to know (e.g. how to start comfyUI on nas, avoid overloading models, web search, ports)"},
+                        "top_k": {"type": "integer", "description": "Max results (1-10, default 4)"}
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "knowledge.get",
+                "description": "Fetch a specific knowledge document (e.g. plans.md, AGENTS.md, SKILL.md, NAS/POP runbook) by path or id from the knowledge base.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Knowledge doc path or id"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "rag.search",
                 "description": "Semantic search over the project index. Returns file locations only while file reads are gated; use file.read to open a hit.",
                 "parameters": {

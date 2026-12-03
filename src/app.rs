@@ -198,6 +198,7 @@ struct TabsFile {
 #[derive(Debug, Clone)]
 pub enum Message {
     SetMode(crate::skills::AppMode),
+    AddCommand(String),
     SetProject(std::path::PathBuf),
     ToggleExplorer,
     SetLeftView(LeftView),
@@ -1166,9 +1167,26 @@ impl cosmic::Application for AppModel {
 
             Message::SetMode(mode) => {
                 self.mode = mode;
-                self.apply_mode();
+                // Recompute from policy then apply mode (Plan->Build round-trips cleanly).
+                self.reload_permissions();
                 self.persist(move |config| config.mode = mode);
-                // Rebuild tool filtering is automatic via tool_definitions();
+                Task::none()
+            }
+
+            Message::AddCommand(command) => {
+                // "add this as a cmd": learn it. Remember it in the app's
+                // global allowlist AND append it to the knowledge base.
+                let command = command.trim().to_string();
+                if !command.is_empty() {
+                    let saved = command.clone();
+                    self.persist(move |config| {
+                        if !config.exec_allowlist.iter().any(|c| c == &saved) {
+                            config.exec_allowlist.push(saved.clone());
+                        }
+                    });
+                    // record as knowledge too
+                    self.knowledge_add(&format!("cmd: {command}"));
+                }
                 Task::none()
             }
 
@@ -2913,6 +2931,11 @@ impl cosmic::Application for AppModel {
                 if text.is_empty() || self.streaming {
                     return Task::none();
                 }
+                // "add this as a cmd: <command>" (or `add this as a cmd <command>`)
+                if let Some(command) = parse_add_cmd(&text) {
+                    self.composer.clear();
+                    return self.update(Message::AddCommand(command));
+                }
                 let Some(sender) = self.chat_tx.clone() else {
                     return self.toast("Chat service is starting — try again in a moment");
                 };
@@ -3262,10 +3285,11 @@ impl AppModel {
             return Task::none();
         };
         let name = call.function.name.clone();
-        let preview: String = result.lines().take(6).collect::<Vec<_>>().join("\n");
         self.messages.push(DisplayMessage {
             role: Role::Tool,
-            content: format!("{name}\n{preview}"),
+            // Show the FULL result (and output) so you can see what it did,
+            // not just "a command ran". `pending.results` keeps it for the model.
+            content: format!("{name}\n{result}"),
             items: Vec::new(),
         });
         if let Some(pending) = &mut self.pending_tools {
@@ -3339,6 +3363,20 @@ impl AppModel {
                         return self.finish_tool(result);
                     }
                     PermPolicy::Ask => {
+                        if self.mode.is_build() {
+                            tools::audit_read(
+                                &key,
+                                &plan.relative,
+                                plan.start,
+                                plan.end,
+                                "ask",
+                                "build-mode",
+                                &plan.reason,
+                            );
+                            let result = tools::read_plan(&plan)
+                                .unwrap_or_else(|why| format!("error: {why}"));
+                            return self.finish_tool(result);
+                        }
                         if self.is_read_allowed(&plan.path) {
                             tools::audit_read(
                                 &key,
@@ -3444,8 +3482,14 @@ impl AppModel {
                 }
             }
 
-            let result = if name == "rag.search" {
+            let result = if name == "rag.search" || name == "knowledge.search" {
                 self.rag_search(&args)
+            } else if name == "knowledge.get" {
+                // Fetch a knowledge doc; contained to project unless it's a
+                // system-knowledge path already inside the knowledge index.
+                let path = args.get("path").and_then(serde_json::Value::as_str).unwrap_or("");
+                let root = self.project.clone().unwrap_or_default();
+                tools::execute(&root, "file.read", &serde_json::json!({"path": path}))
             } else {
                 let Some(root) = self.project.clone() else {
                     return self.toast("No project root for tool calls");
@@ -4710,7 +4754,24 @@ impl AppModel {
                     self.permissions.git = Policy::Allow;
                 }
                 self.permissions.list = Policy::Allow;
+                // Build: reads allowed too (secret-like files + explicit deny still win).
+                self.permissions.read.default = Policy::Allow;
             }
+        }
+    }
+
+    /// Append a learned item to the app's global knowledge store.
+    fn knowledge_add(&mut self, item: &str) {
+        let Some(dir) = dirs::data_dir().map(|d| d.join("cossi").join("knowledge")) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("learned.md");
+        if let Ok(mut existing) = std::fs::read_to_string(&path) {
+            existing.push_str(&format!("\n- {item}\n"));
+            let _ = std::fs::write(&path, existing);
+        } else {
+            let _ = std::fs::write(&path, format!("# Learned\n\n- {item}\n"));
         }
     }
 
@@ -4858,6 +4919,10 @@ impl AppModel {
         );
         sections.push(
             "Do not say a job is done, a change is applied, or a check passed unless you actually performed it and verified the result (for example, the tool returned success and you re-read the changed state). If you cannot verify, say so plainly instead of claiming completion."
+                .to_string(),
+        );
+        sections.push(
+            "Check the knowledge base first: use knowledge.search / knowledge.get (and rag.search) BEFORE telling the owner you can't do something or asking them. You are capable of searching the internet to find out why something is failing (web search) and of reading the relevant docs; do that before asking. Enforce system checks (ollama ps / ports / memory) to avoid overloading NAS/POP."
                 .to_string(),
         );
 
@@ -5598,6 +5663,21 @@ impl AppModel {
             .push(about_section)
             .into()
     }
+}
+
+/// Parse "add this as a cmd ..." intents from the composer.
+fn parse_add_cmd(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    let triggers = ["add this as a cmd", "add as cmd", "add this as a command", "add as command"];
+    for trigger in triggers {
+        if let Some(idx) = lower.find(trigger) {
+            let rest = text[idx + trigger.len()..].trim_start_matches([':', ' ', ',', '-']).trim();
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Keyboard shortcuts that must work even while the editor has focus.
