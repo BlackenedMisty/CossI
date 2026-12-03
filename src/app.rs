@@ -150,6 +150,7 @@ pub enum Select {
     CloseAction,
     Policy,
     Model,
+    Mode,
 }
 
 struct PendingTools {
@@ -2809,6 +2810,14 @@ impl cosmic::Application for AppModel {
                         return self.update(Message::SetEmbeddingLane(index));
                     }
                     Some(Select::Model) => return self.update(Message::SetModel(index)),
+                    Some(Select::Mode) => {
+                        let mode = if index == 1 {
+                            crate::skills::AppMode::Build
+                        } else {
+                            crate::skills::AppMode::Plan
+                        };
+                        return self.update(Message::SetMode(mode));
+                    }
                     None => {}
                 }
                 Task::none()
@@ -4534,6 +4543,11 @@ impl AppModel {
             widget::row::with_capacity(6)
                 .align_y(Alignment::Center)
                 .spacing(6)
+                .push(self.select(
+                    Select::Mode,
+                    vec!["Plan".to_string(), "Build".to_string()],
+                    if self.mode.is_build() { 1 } else { 0 },
+                ))
                 .push(
                     widget::button::icon(icon::from_name(if self.recording {
                         "media-record-symbolic"
