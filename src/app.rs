@@ -2448,7 +2448,14 @@ impl cosmic::Application for AppModel {
                         let chunks = index.chunks.len();
                         self.rag = Some(index);
                         if let Some(id) = job {
-                            self.jobs.finish(id, format!("{chunks} chunks"));
+                            // Verify before marking done: an index with no chunks
+                            // means nothing was actually indexed.
+                            self.jobs.mark_verifying(id, format!("{chunks} chunks"));
+                            if chunks == 0 {
+                                self.jobs.fail(id, "no chunks were indexed — nothing verified".to_string());
+                            } else {
+                                self.jobs.finish(id, format!("{chunks} chunks verified"));
+                            }
                         }
                         self.jobs.prune();
                         if self.config.notify_jobs
@@ -2545,7 +2552,7 @@ impl cosmic::Application for AppModel {
                         Task::batch([toast, task])
                     }
                     Some(Approval::Read(plan)) => {
-                        self.approve_read_path(&plan.path);
+                        self.approve_read_path(&plan.path, &plan.relative);
                         let key = self.assistant_key();
                         tools::audit_read(
                             &key,
@@ -4654,11 +4661,22 @@ impl AppModel {
                 .is_some_and(|allowed| allowed.contains(path))
     }
 
-    fn approve_read_path(&mut self, path: &Path) {
+    fn approve_read_path(&mut self, path: &Path, relative: &str) {
+        // Remember for this session…
         self.read_allow
             .entry(self.assistant_key())
             .or_default()
             .insert(path.to_path_buf());
+        // …and persist the approval to the app's global config so the owner
+        // is only asked once. Secret-like denials still take precedence.
+        let global = self.policy_store.global_path.clone();
+        match permissions::grant_read_allow(&global, relative) {
+            Ok(()) => self.reload_permissions(),
+            Err(why) => {
+                self.permissions_error =
+                    Some(format!("could not save read permission: {why}"));
+            }
+        }
     }
 
     fn fetch_all_models(&self) -> Task<cosmic::Action<Message>> {
@@ -4693,9 +4711,53 @@ impl AppModel {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "an unknown directory".to_string());
-        format!(
-            "You are CossI, a coding assistant inside a native COSMIC desktop app.              The active project root is {project}. Be concise and practical.              File contents are permission-gated: file.read pauses for the owner to approve it, and search.text or rag.search return locations only. If a read is denied, ask which files the owner wants to share.              When you show code, use fenced blocks with a language tag."
-        )
+
+        let assistant = self.assistant();
+
+        let mut sections: Vec<String> = Vec::new();
+
+        // Base identity + project.
+        sections.push(format!(
+            "You are CossI, a coding assistant inside a native COSMIC desktop app. The active project root is {project}. Be concise and practical. When you show code, use fenced blocks with a language tag."
+        ));
+
+        // Per-assistant overrides (previously stored but never applied).
+        if let Some(assistant) = assistant {
+            let custom = assistant.system_prompt.trim();
+            if !custom.is_empty() {
+                sections.push(format!("Assistant instructions:\n{custom}"));
+            }
+        }
+
+        // Skills that actually work, merged with per-assistant extras.
+        let extra_skills = assistant.map(|a| a.skills.as_str()).unwrap_or("");
+        sections.push(crate::skills::skills_section(extra_skills));
+
+        // Loops + tools that actually work.
+        let tool_names: Vec<String> = self
+            .tool_definitions()
+            .iter()
+            .filter_map(|definition| {
+                definition["function"]["name"].as_str().map(str::to_string)
+            })
+            .collect();
+        sections.push(crate::skills::loops_section(
+            &tool_names,
+            self.tools_enabled,
+            self.allow_writes,
+        ));
+
+        // Honesty / verification rules.
+        sections.push(
+            "Permissions: file contents are permission-gated. file.read may pause for the owner to approve; once the owner approves a read it is remembered and not asked again. search.text or rag.search return locations only unless content search is allowed. If a read is denied, ask which files the owner wants to share. Never invent file contents, tool results, or test output."
+                .to_string(),
+        );
+        sections.push(
+            "Do not say a job is done, a change is applied, or a check passed unless you actually performed it and verified the result (for example, the tool returned success and you re-read the changed state). If you cannot verify, say so plainly instead of claiming completion."
+                .to_string(),
+        );
+
+        sections.join("\n\n")
     }
 
     fn status_bar(&self) -> Element<'_, Message> {
@@ -5156,7 +5218,7 @@ impl AppModel {
             ));
             assistant_rows.push(self.settings_row_owned(
                 "Skills".to_string(),
-                Some("Comma-separated skills appended to the prompt".to_string()),
+                Some("Comma-separated working skills added to the prompt".to_string()),
                 widget::text_input("skills", &draft.skills)
                     .on_input(Message::AssistantSkills)
                     .size(self.fs(13.0))

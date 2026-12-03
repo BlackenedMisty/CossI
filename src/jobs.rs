@@ -39,6 +39,8 @@ impl JobKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobState {
     Running,
+    /// Work finished but not yet checked; not counted as done.
+    Verifying(String),
     Done(String),
     Failed(String),
 }
@@ -91,6 +93,11 @@ impl Jobs {
         self.set_state(id, JobState::Done(detail.into()))
     }
 
+    /// Mark a job as verifying (not yet done) until evidence is confirmed.
+    pub fn mark_verifying(&mut self, id: u64, detail: impl Into<String>) -> Option<Job> {
+        self.set_state(id, JobState::Verifying(detail.into()))
+    }
+
     pub fn fail(&mut self, id: u64, detail: impl Into<String>) -> Option<Job> {
         self.set_state(id, JobState::Failed(detail.into()))
     }
@@ -105,7 +112,7 @@ impl Jobs {
     pub fn running(&self) -> impl Iterator<Item = &Job> {
         self.items
             .iter()
-            .filter(|job| matches!(job.state, JobState::Running))
+            .filter(|job| matches!(job.state, JobState::Running | JobState::Verifying(_)))
     }
 
     pub fn running_count(&self) -> usize {
@@ -123,7 +130,7 @@ impl Jobs {
         let finished: Vec<u64> = self
             .items
             .iter()
-            .filter(|job| !matches!(job.state, JobState::Running))
+            .filter(|job| matches!(job.state, JobState::Done(_) | JobState::Failed(_)))
             .map(|job| job.id)
             .collect();
         if finished.len() > KEEP {

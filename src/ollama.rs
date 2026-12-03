@@ -138,7 +138,9 @@ pub async fn list_models(endpoint: String) -> Result<Vec<RemoteModel>, String> {
         .map_err(|why| format!("{why}"))?;
 
     if !response.status().is_success() {
-        return Err(format!("lane returned HTTP {}", response.status()));
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!("lane returned HTTP {status}: {text}"));
     }
 
     let tags: TagsResponse = response.json().await.map_err(|why| why.to_string())?;
@@ -303,9 +305,14 @@ pub fn service() -> impl futures::Stream<Item = Event> + Send + 'static {
                 let mut buffer = String::new();
 
                 while let Some(chunk) = stream.next().await {
-                    let Ok(bytes) = chunk else {
-                        let _ = output.send(Event::Error("stream interrupted".into())).await;
-                        break;
+                    let bytes = match chunk {
+                        Ok(bytes) => bytes,
+                        Err(why) => {
+                            let _ = output
+                                .send(Event::Error(format!("stream interrupted: {why}")))
+                                .await;
+                            break;
+                        }
                     };
                     buffer.push_str(&String::from_utf8_lossy(&bytes));
 
@@ -431,7 +438,9 @@ pub async fn ps(endpoint: String) -> Result<Vec<RunningModel>, String> {
         .map_err(|why| why.to_string())?;
     let response = client.get(url).send().await.map_err(|why| why.to_string())?;
     if !response.status().is_success() {
-        return Err(format!("lane returned HTTP {}", response.status()));
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!("lane returned HTTP {status}: {text}"));
     }
     let value: serde_json::Value = response.json().await.map_err(|why| why.to_string())?;
     let models = value

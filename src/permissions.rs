@@ -474,6 +474,50 @@ fn read_file(path: &Path, errors: &mut Vec<String>, scope: &str) -> Option<Permi
     }
 }
 
+/// Persist a read-allow rule for `relative` into the global permissions file,
+/// so the owner is only asked once. Secret-like denials still win, and reads
+/// are never widened beyond `allow`. Returns the file written.
+pub fn grant_read_allow(global_path: &Path, relative: &str) -> Result<(), String> {
+    let mut value: serde_json::Value = if global_path.is_file() {
+        let text = std::fs::read_to_string(global_path).map_err(|why| why.to_string())?;
+        serde_json::from_str(&text).map_err(|why| why.to_string())?
+    } else {
+        serde_json::from_str(DEFAULT_GLOBAL).map_err(|why| why.to_string())?
+    };
+
+    let root = value
+        .as_object_mut()
+        .ok_or_else(|| "permissions root must be a JSON object".to_string())?;
+    root.entry("version").or_insert(serde_json::json!(1));
+    let permission = root
+        .entry("permission")
+        .or_insert_with(|| serde_json::json!({}));
+    let permission = permission
+        .as_object_mut()
+        .ok_or_else(|| "permission must be a JSON object".to_string())?;
+
+    let read = permission.entry("read").or_insert_with(|| serde_json::json!({}));
+    // Normalise a plain-string read policy into glob form before adding a key.
+    if let Some(policy) = read.as_str().map(|policy| policy.to_string()) {
+        *read = serde_json::json!({ "*": policy });
+    }
+    if !read.is_object() {
+        *read = serde_json::json!({});
+    }
+    let read = read
+        .as_object_mut()
+        .ok_or_else(|| "permission.read must be an object".to_string())?;
+
+    let key = relative.replace('\\', "/");
+    read.insert(key, serde_json::json!("allow"));
+
+    if let Some(parent) = global_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|why| why.to_string())?;
+    }
+    let body = serde_json::to_string_pretty(&value).map_err(|why| why.to_string())?;
+    std::fs::write(global_path, body).map_err(|why| why.to_string())
+}
+
 pub fn write_default(path: &Path, project: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|why| why.to_string())?;
@@ -602,6 +646,40 @@ mod tests {
         assert_eq!(permissions.read.decide("docs/a.md"), Policy::Allow);
         assert_eq!(permissions.read.decide(".env"), Policy::Deny);
         assert_eq!(permissions.read.decide("src/a.rs"), Policy::Ask);
+    }
+
+    #[test]
+    fn grant_read_allow_persists_and_keeps_secrets() {
+        let dir = std::env::temp_dir().join(format!("cossi-grant-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("permissions.json");
+        let _ = std::fs::remove_file(&path);
+
+        grant_read_allow(&path, "src/app.rs").unwrap();
+        grant_read_allow(&path, "README.md").unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file: PermissionFile = serde_json::from_str(&text).unwrap();
+        file.validate().unwrap();
+        let store = Store {
+            global_path: path.clone(),
+            project_path: None,
+            global_exists: true,
+            project_exists: false,
+            error: None,
+            global: Some(file),
+            project: None,
+        };
+        let perms = store.effective(None);
+        assert_eq!(perms.read.decide("src/app.rs"), Policy::Allow);
+        assert_eq!(perms.read.decide("README.md"), Policy::Allow);
+        // Untouched paths keep their prior rule…
+        assert_eq!(perms.read.decide("src/other.rs"), Policy::Ask);
+        // …and secret-like files stay denied even after a read-allow grant.
+        assert_eq!(perms.read.decide(".env"), Policy::Deny);
+        assert_eq!(perms.read.decide("src/app.pem"), Policy::Deny);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

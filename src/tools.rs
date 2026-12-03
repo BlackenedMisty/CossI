@@ -14,7 +14,7 @@ pub fn definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "file.read",
-                "description": "Read a text file inside the project. Returns numbered lines. The owner is asked to approve the read unless the permission policy allows it.",
+                "description": "Read a text file inside the project. Returns numbered lines. Reading is permission-gated: the owner is asked once, then the approval is remembered in global config; secret-like files stay denied.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -261,7 +261,7 @@ pub fn prepare_read(root: &Path, args: &Value) -> Result<ReadPlan, String> {
 
 pub fn read_plan(plan: &ReadPlan) -> Result<String, String> {
     let text = std::fs::read_to_string(&plan.path)
-        .map_err(|_| "file is binary or unreadable".to_string())?;
+        .map_err(|why| format!("could not read {}: {why}", plan.path.display()))?;
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
     let first = plan.start.max(1);
@@ -1109,7 +1109,7 @@ fn resolve(root: &Path, relative: &str) -> Result<PathBuf, String> {
     };
     let canonical = candidate
         .canonicalize()
-        .map_err(|_| format!("no such path: {relative}"))?;
+        .map_err(|why| format!("no such path: {relative} ({why})"))?;
     if !canonical.starts_with(&root_canon) {
         return Err("path is outside the project".into());
     }
@@ -1130,7 +1130,7 @@ fn file_read(root: &Path, args: &Value) -> Result<String, String> {
         return Err("file is larger than 1 MB".into());
     }
     let text = std::fs::read_to_string(&resolved)
-        .map_err(|_| "file is binary or unreadable".to_string())?;
+        .map_err(|why| format!("could not read {}: {why}", resolved.display()))?;
 
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
