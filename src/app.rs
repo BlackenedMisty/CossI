@@ -72,7 +72,7 @@ pub struct AppModel {
     tool_rounds: u8,
     tools_enabled: bool,
     pending_tools: Option<PendingTools>,
-    pending_write: Option<tools::WritePlan>,
+    pending_approval: Option<Approval>,
     editor_dialog: Option<EditorDialog>,
     editor_state: EditorState,
     explorer_dialog: Option<ExplorerDialog>,
@@ -134,6 +134,11 @@ enum ExplorerDialog {
     NewFolder { name: String },
     Rename { from: PathBuf, name: String },
     Delete { path: PathBuf },
+}
+
+enum Approval {
+    Write(tools::WritePlan),
+    Action(tools::ActionPlan),
 }
 
 enum EditorDialog {
@@ -210,7 +215,7 @@ pub enum Message {
     ChatDelta(String),
     ChatToolCalls(Vec<ToolCall>),
     ToggleTools,
-    ApproveWrite,
+    ApprovePending,
     OpenGoToLine,
     EditorKey(cosmic::iced::keyboard::Event),
     EditorWheel(i32),
@@ -257,7 +262,8 @@ pub enum Message {
     DialogReplaceAll,
     DialogReplaceOne,
     DialogEditorClose,
-    DenyWrite,
+    DenyPending,
+    ActionDone(String),
     SetEmbeddingLane(usize),
     ToggleAutoSpeak(bool),
     SetVoiceSpeed(f32),
@@ -451,7 +457,7 @@ impl cosmic::Application for AppModel {
             tool_rounds: 0,
             tools_enabled: true,
             pending_tools: None,
-            pending_write: None,
+            pending_approval: None,
             editor_dialog: None,
             editor_state: EditorState::default(),
             explorer_dialog: None,
@@ -734,40 +740,76 @@ impl cosmic::Application for AppModel {
             });
         }
 
-        if let Some(plan) = &self.pending_write {
-            let name = plan
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let diff: String = plan.diff.lines().take(220).collect::<Vec<_>>().join("\n");
-            let body = if plan.reason.is_empty() {
-                "The model proposes this change. Nothing is written until you approve.".to_string()
-            } else {
-                plan.reason.clone()
-            };
+        if let Some(approval) = &self.pending_approval {
+            return Some(match approval {
+                Approval::Write(plan) => {
+                    let name = plan
+                        .path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let diff: String =
+                        plan.diff.lines().take(220).collect::<Vec<_>>().join("\n");
+                    let body = if plan.reason.is_empty() {
+                        "The model proposes this change. Nothing is written until you approve."
+                            .to_string()
+                    } else {
+                        plan.reason.clone()
+                    };
 
-            return Some(
-                widget::dialog()
-                    .title(format!("Apply change to {name}?"))
-                    .body(body)
-                    .control(
-                        widget::scrollable(
-                            widget::text(diff)
-                                .font(cosmic::font::mono())
-                                .size(self.fs(11.0))
-                                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                    widget::dialog()
+                        .title(format!("Apply change to {name}?"))
+                        .body(body)
+                        .control(
+                            widget::scrollable(
+                                widget::text(diff)
+                                    .font(cosmic::font::mono())
+                                    .size(self.fs(11.0))
+                                    .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                            )
+                            .height(Length::Fixed(320.0)),
                         )
-                        .height(Length::Fixed(320.0)),
-                    )
-                    .primary_action(
-                        widget::button::suggested("Apply").on_press(Message::ApproveWrite),
-                    )
-                    .secondary_action(
-                        widget::button::destructive("Deny").on_press(Message::DenyWrite),
-                    )
-                    .into(),
-            );
+                        .primary_action(
+                            widget::button::suggested("Apply")
+                                .on_press(Message::ApprovePending),
+                        )
+                        .secondary_action(
+                            widget::button::destructive("Deny")
+                                .on_press(Message::DenyPending),
+                        )
+                        .into()
+                }
+                Approval::Action(plan) => {
+                    let body = if plan.reason.is_empty() {
+                        "The model proposes this action. Nothing runs until you approve."
+                            .to_string()
+                    } else {
+                        plan.reason.clone()
+                    };
+
+                    widget::dialog()
+                        .title(plan.title())
+                        .body(body)
+                        .control(
+                            widget::scrollable(
+                                widget::text(plan.detail.clone())
+                                    .font(cosmic::font::mono())
+                                    .size(self.fs(11.0))
+                                    .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                            )
+                            .height(Length::Fixed(220.0)),
+                        )
+                        .primary_action(
+                            widget::button::suggested(plan.confirm_label())
+                                .on_press(Message::ApprovePending),
+                        )
+                        .secondary_action(
+                            widget::button::destructive("Deny")
+                                .on_press(Message::DenyPending),
+                        )
+                        .into()
+                }
+            });
         }
 
         let pending = self.pending_close?;
@@ -897,7 +939,17 @@ impl cosmic::Application for AppModel {
     fn on_escape(&mut self) -> Task<cosmic::Action<Self::Message>> {
         self.set_show_context(false);
         self.editor_dialog = None;
-        self.pending_write = None;
+        match self.pending_approval.take() {
+            Some(Approval::Write(plan)) => {
+                tools::audit(&plan, false);
+                return self.finish_tool("change denied by the user".to_string());
+            }
+            Some(Approval::Action(plan)) => {
+                tools::audit_action(&plan, false, "denied");
+                return self.finish_tool("action denied by the user".to_string());
+            }
+            None => {}
+        }
         Task::none()
     }
 
@@ -2063,37 +2115,54 @@ impl cosmic::Application for AppModel {
                 self.advance_tools()
             }
 
-            Message::ApproveWrite => {
-                let Some(plan) = self.pending_write.take() else {
-                    return Task::none();
-                };
-                let outcome = match tools::apply(&plan) {
-                    Ok(()) => {
-                        tools::audit(&plan, true);
-                        for tab in &mut self.tabs {
-                            if tab.path() == plan.path
-                                && let Some(doc) = tab.doc_mut()
-                            {
-                                tab::reload_if_clean(doc);
+            Message::ApprovePending => {
+                match self.pending_approval.take() {
+                    Some(Approval::Write(plan)) => {
+                        let outcome = match tools::apply(&plan) {
+                            Ok(()) => {
+                                tools::audit(&plan, true);
+                                for tab in &mut self.tabs {
+                                    if tab.path() == plan.path
+                                        && let Some(doc) = tab.doc_mut()
+                                    {
+                                        tab::reload_if_clean(doc);
+                                    }
+                                }
+                                format!("applied ({} bytes written)", plan.new.len())
                             }
-                        }
-                        format!("applied ({} bytes written)", plan.new.len())
+                            Err(why) => {
+                                tools::audit(&plan, false);
+                                format!("error: {why}")
+                            }
+                        };
+                        self.finish_tool(outcome)
                     }
-                    Err(why) => {
-                        tools::audit(&plan, false);
-                        format!("error: {why}")
+                    Some(Approval::Action(plan)) => {
+                        let label = plan.tool.clone();
+                        let toast = self.toast(format!("Running {label}…"));
+                        let task = Task::perform(tools::run_action(plan), Message::ActionDone)
+                            .map(cosmic::Action::App);
+                        Task::batch([toast, task])
                     }
-                };
-                self.finish_tool(outcome)
+                    None => Task::none(),
+                }
             }
 
-            Message::DenyWrite => {
-                let Some(plan) = self.pending_write.take() else {
-                    return Task::none();
-                };
-                tools::audit(&plan, false);
-                self.finish_tool("change denied by the user".to_string())
+            Message::DenyPending => {
+                match self.pending_approval.take() {
+                    Some(Approval::Write(plan)) => {
+                        tools::audit(&plan, false);
+                        self.finish_tool("change denied by the user".to_string())
+                    }
+                    Some(Approval::Action(plan)) => {
+                        tools::audit_action(&plan, false, "denied");
+                        self.finish_tool("action denied by the user".to_string())
+                    }
+                    None => Task::none(),
+                }
             }
+
+            Message::ActionDone(result) => self.finish_tool(result),
 
             Message::ChatDone => {
                 self.streaming = false;
@@ -2627,7 +2696,7 @@ impl AppModel {
                     return true;
                 }
                 let name = definition["function"]["name"].as_str().unwrap_or("");
-                !tools::is_write_tool(name)
+                !tools::is_gated_tool(name)
             })
             .collect()
     }
@@ -2743,9 +2812,9 @@ impl AppModel {
             let name = call.function.name.clone();
             let args = call.function.arguments.clone();
 
-            if tools::is_write_tool(&name) && !self.allow_writes {
+            if tools::is_gated_tool(&name) && !self.allow_writes {
                 return self.finish_tool(
-                    "error: writes are disabled for this assistant".to_string(),
+                    "error: writes and commands are disabled for this assistant".to_string(),
                 );
             }
 
@@ -2755,7 +2824,22 @@ impl AppModel {
                 };
                 match tools::prepare_write(&root, &name, &args) {
                     Ok(plan) => {
-                        self.pending_write = Some(plan);
+                        self.pending_approval = Some(Approval::Write(plan));
+                        return Task::none();
+                    }
+                    Err(why) => {
+                        return self.finish_tool(format!("error: {why}"));
+                    }
+                }
+            }
+
+            if tools::is_action_tool(&name) {
+                let Some(root) = self.project.clone() else {
+                    return self.toast("No project root for tool calls");
+                };
+                match tools::prepare_action(&root, &name, &args) {
+                    Ok(plan) => {
+                        self.pending_approval = Some(Approval::Action(plan));
                         return Task::none();
                     }
                     Err(why) => {
@@ -4194,7 +4278,7 @@ impl AppModel {
             ));
             assistant_rows.push(self.settings_row_owned(
                 "Tools".to_string(),
-                Some("Write tools always ask for diff approval".to_string()),
+                Some("Write, exec and git tools always ask for approval".to_string()),
                 self.select(
                     Select::AssistantTools,
                     vec!["none".into(), "read".into(), "write".into()],

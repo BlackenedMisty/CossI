@@ -76,6 +76,103 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "shell.exec",
+                "description": "Run a command in the project after the user approves it. There is no shell: pipes and redirection are not interpreted. Pass argv as an array; commands that need a shell can use [\"sh\", \"-c\", \"…\"]. Interactive prompts will fail.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "argv": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Program and arguments, for example [\"cargo\", \"test\"]"
+                        },
+                        "command": {"type": "string", "description": "Alternatively a command line split on spaces; quotes are supported"},
+                        "cwd": {"type": "string", "description": "Working directory relative to the project root"},
+                        "timeout_secs": {"type": "integer", "description": "Kill after this many seconds (default 120, max 600)"},
+                        "reason": {"type": "string", "description": "One line explaining why"}
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "git.status",
+                "description": "Show short git status for the project.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "git.diff",
+                "description": "Show the current git diff, optionally limited to one path or to staged changes.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Optional path relative to the project root"},
+                        "staged": {"type": "boolean", "description": "Show staged changes instead of unstaged"}
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "git.add",
+                "description": "Stage files for commit. The user approves the exact command first.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "paths": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Paths relative to the project root; omit to stage every change"
+                        },
+                        "reason": {"type": "string", "description": "One line explaining why"}
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "git.commit",
+                "description": "Create a git commit. Paths are staged first when given. The user approves the exact commands first.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "message": {"type": "string", "description": "Commit message"},
+                        "paths": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional paths to stage before committing; omit to commit what is already staged"
+                        },
+                        "reason": {"type": "string", "description": "One line explaining why"}
+                    },
+                    "required": ["message"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "git.push",
+                "description": "Push commits to a remote. The user approves the exact command first. Credential prompts are disabled, so this fails fast instead of hanging.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "remote": {"type": "string", "description": "Remote name or URL; defaults to the branch upstream or origin"},
+                        "branch": {"type": "string", "description": "Branch to push; defaults to the current branch"},
+                        "set_upstream": {"type": "boolean", "description": "Also set the upstream for the branch"},
+                        "reason": {"type": "string", "description": "One line explaining why"}
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "rag.search",
                 "description": "Semantic search over the project index. Use it to find relevant code by meaning when you do not know the file name.",
                 "parameters": {
@@ -116,6 +213,622 @@ pub struct WritePlan {
 
 pub fn is_write_tool(name: &str) -> bool {
     matches!(name, "file.write" | "file.patch")
+}
+
+#[derive(Clone, Debug)]
+pub enum ActionKind {
+    Exec,
+    GitAdd,
+    GitCommit,
+    GitPush,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+/// A command the model proposed. Nothing runs until the user approves it.
+#[derive(Clone, Debug)]
+pub struct ActionPlan {
+    pub tool: String,
+    pub kind: ActionKind,
+    pub steps: Vec<CommandSpec>,
+    pub cwd: PathBuf,
+    pub timeout_secs: u64,
+    pub detail: String,
+    pub reason: String,
+}
+
+impl ActionPlan {
+    pub fn title(&self) -> &'static str {
+        match self.kind {
+            ActionKind::Exec => "Run this command?",
+            ActionKind::GitAdd => "Stage these files?",
+            ActionKind::GitCommit => "Create this commit?",
+            ActionKind::GitPush => "Push to a remote?",
+        }
+    }
+
+    pub fn confirm_label(&self) -> &'static str {
+        match self.kind {
+            ActionKind::Exec => "Run",
+            ActionKind::GitAdd => "Stage",
+            ActionKind::GitCommit => "Commit",
+            ActionKind::GitPush => "Push",
+        }
+    }
+}
+
+pub fn is_action_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "shell.exec" | "git.add" | "git.commit" | "git.push"
+    )
+}
+
+/// Tools that change the project, the repository, or the remote.
+pub fn is_gated_tool(name: &str) -> bool {
+    is_write_tool(name) || is_action_tool(name)
+}
+
+/// Validate an action and build the exact argv that will be shown for approval.
+pub fn prepare_action(root: &Path, name: &str, args: &Value) -> Result<ActionPlan, String> {
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let reason = args
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let mut plan = match name {
+        "shell.exec" => {
+            let argv = exec_argv(args)?;
+            let cwd = match args
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(dir) => {
+                    let path = resolve(&root_canon, dir)?;
+                    if !path.is_dir() {
+                        return Err(format!("cwd is not a directory: {dir}"));
+                    }
+                    path
+                }
+                None => root_canon.clone(),
+            };
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(120)
+                .clamp(1, 600);
+            let steps = vec![CommandSpec {
+                program: argv[0].clone(),
+                args: argv[1..].to_vec(),
+            }];
+            ActionPlan {
+                tool: name.into(),
+                kind: ActionKind::Exec,
+                steps,
+                cwd,
+                timeout_secs,
+                detail: String::new(),
+                reason: reason.clone(),
+            }
+        }
+        "git.add" => {
+            let paths = paths_arg(args)?;
+            let step = if paths.is_empty() {
+                CommandSpec {
+                    program: "git".into(),
+                    args: vec!["add".into(), "-A".into()],
+                }
+            } else {
+                let mut list = vec!["add".into(), "--".into()];
+                list.extend(paths);
+                CommandSpec {
+                    program: "git".into(),
+                    args: list,
+                }
+            };
+            ActionPlan {
+                tool: name.into(),
+                kind: ActionKind::GitAdd,
+                steps: vec![step],
+                cwd: root_canon.clone(),
+                timeout_secs: 60,
+                detail: String::new(),
+                reason: reason.clone(),
+            }
+        }
+        "git.commit" => {
+            let message = args
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if message.is_empty() {
+                return Err("message is required".into());
+            }
+            if message.len() > 4096 {
+                return Err("commit message is too long (max 4096 bytes)".into());
+            }
+            if message.contains('\0') {
+                return Err("commit message contains a NUL byte".into());
+            }
+            let paths = paths_arg(args)?;
+            let mut steps = Vec::new();
+            if !paths.is_empty() {
+                let mut list = vec!["add".into(), "--".into()];
+                list.extend(paths);
+                steps.push(CommandSpec {
+                    program: "git".into(),
+                    args: list,
+                });
+            }
+            steps.push(CommandSpec {
+                program: "git".into(),
+                args: vec!["commit".into(), "-m".into(), message],
+            });
+            ActionPlan {
+                tool: name.into(),
+                kind: ActionKind::GitCommit,
+                steps,
+                cwd: root_canon.clone(),
+                timeout_secs: 120,
+                detail: String::new(),
+                reason: reason.clone(),
+            }
+        }
+        "git.push" => {
+            let mut remote = args
+                .get("remote")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let mut branch = args
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let set_upstream = args
+                .get("set_upstream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            if let Some(value) = &remote {
+                validate_remote(value)?;
+            }
+            if let Some(value) = &branch {
+                validate_branch(value)?;
+            }
+
+            let remotes = git_read(&root_canon, &["remote"]).unwrap_or_default();
+            let has_remote = !remotes.trim().is_empty();
+            if remote.is_none() && !has_remote {
+                return Err(
+                    "no git remote is configured; add one first or pass remote explicitly".into(),
+                );
+            }
+
+            if remote.is_none() && branch.is_some() {
+                let value = branch.clone().unwrap_or_default();
+                let configured = git_read(
+                    &root_canon,
+                    &["config", &format!("branch.{value}.remote")],
+                )
+                .unwrap_or_default();
+                let resolved = if configured.trim().is_empty() {
+                    "origin".to_string()
+                } else {
+                    configured.trim().to_string()
+                };
+                validate_remote(&resolved)?;
+                remote = Some(resolved);
+            }
+
+            if remote.is_some() && branch.is_none() {
+                let current = git_read(&root_canon, &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .unwrap_or_default();
+                let current = current.trim();
+                if current.is_empty() || current == "HEAD" {
+                    return Err("cannot push: HEAD is detached".into());
+                }
+                validate_branch(current)?;
+                branch = Some(current.to_string());
+            }
+
+            if set_upstream && (remote.is_none() || branch.is_none()) {
+                return Err("set_upstream needs a remote and a branch".into());
+            }
+
+            let mut list = vec!["push".to_string()];
+            if set_upstream {
+                list.push("--set-upstream".into());
+            }
+            if let Some(value) = &remote {
+                list.push(value.clone());
+            }
+            if let Some(value) = &branch {
+                list.push(value.clone());
+            }
+
+            ActionPlan {
+                tool: name.into(),
+                kind: ActionKind::GitPush,
+                steps: vec![CommandSpec {
+                    program: "git".into(),
+                    args: list,
+                }],
+                cwd: root_canon.clone(),
+                timeout_secs: 300,
+                detail: String::new(),
+                reason: reason.clone(),
+            }
+        }
+        other => return Err(format!("not an action tool: {other}")),
+    };
+
+    let mut detail = String::new();
+    for step in &plan.steps {
+        detail.push_str(&format!("$ {}\n", render_command(step)));
+    }
+    detail.push_str(&format!("cwd: {}\n", plan.cwd.display()));
+    detail.push_str(&format!("timeout: {}s", plan.timeout_secs));
+    if matches!(plan.kind, ActionKind::GitPush) {
+        detail.push_str("\nnote: network operation; git credential prompts are disabled");
+    }
+    plan.detail = detail;
+    Ok(plan)
+}
+
+fn exec_argv(args: &Value) -> Result<Vec<String>, String> {
+    let argv: Vec<String> = if let Some(list) = args.get("argv").and_then(Value::as_array) {
+        let mut argv = Vec::new();
+        for item in list {
+            let value = item
+                .as_str()
+                .ok_or("argv entries must be strings")?
+                .to_string();
+            argv.push(value);
+        }
+        argv
+    } else if let Some(command) = args.get("command").and_then(Value::as_str) {
+        split_command(command)?
+    } else {
+        return Err("argv or command is required".into());
+    };
+
+    if argv.is_empty() || argv[0].trim().is_empty() {
+        return Err("the program name is empty".into());
+    }
+    if argv.iter().any(|value| value.contains('\0')) {
+        return Err("a command argument contains a NUL byte".into());
+    }
+    if argv.len() > 256 {
+        return Err("too many arguments (max 256)".into());
+    }
+    Ok(argv)
+}
+
+/// Split a command line without invoking a shell. Operators are rejected so
+/// the preview cannot hide extra commands.
+fn split_command(input: &str) -> Result<Vec<String>, String> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut double = false;
+    let mut started = false;
+    let mut index = 0;
+
+    while index < chars.len() {
+        let ch = chars[index];
+        if double {
+            if ch == '"' {
+                double = false;
+            } else if ch == '\\' && index + 1 < chars.len() {
+                index += 1;
+                current.push(chars[index]);
+            } else {
+                current.push(ch);
+            }
+        } else {
+            match ch {
+                '"' => {
+                    double = true;
+                    started = true;
+                }
+                '\'' => {
+                    index += 1;
+                    while index < chars.len() && chars[index] != '\'' {
+                        current.push(chars[index]);
+                        index += 1;
+                    }
+                    if index >= chars.len() {
+                        return Err("unterminated single quote".into());
+                    }
+                    started = true;
+                }
+                '\\' => {
+                    if index + 1 < chars.len() {
+                        index += 1;
+                        current.push(chars[index]);
+                        started = true;
+                    }
+                }
+                '|' | ';' | '&' | '>' | '<' | '`' | '\n' | '\r' => {
+                    return Err(format!(
+                        "shell operator `{ch}` is not supported; pass argv, or wrap the line in sh -c"
+                    ));
+                }
+                '$' if chars.get(index + 1) == Some(&'(') => {
+                    return Err(
+                        "command substitution is not supported; pass argv instead".into(),
+                    );
+                }
+                value if value.is_whitespace() => {
+                    if started {
+                        out.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                }
+                value => {
+                    current.push(value);
+                    started = true;
+                }
+            }
+        }
+        index += 1;
+    }
+
+    if double {
+        return Err("unterminated double quote".into());
+    }
+    if started {
+        out.push(current);
+    }
+    if out.is_empty() {
+        return Err("command is empty".into());
+    }
+    Ok(out)
+}
+
+fn paths_arg(args: &Value) -> Result<Vec<String>, String> {
+    let Some(items) = args.get("paths") else {
+        return Ok(Vec::new());
+    };
+    if items.is_null() {
+        return Ok(Vec::new());
+    }
+    let list = items
+        .as_array()
+        .ok_or("paths must be an array of strings")?;
+    if list.len() > 200 {
+        return Err("too many paths (max 200)".into());
+    }
+    let mut out = Vec::new();
+    for item in list {
+        let raw = item.as_str().ok_or("paths must be strings")?;
+        if raw.trim().is_empty() {
+            continue;
+        }
+        out.push(validate_rel_path(raw)?);
+    }
+    Ok(out)
+}
+
+fn validate_rel_path(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("path is empty".into());
+    }
+    if raw.starts_with('-') {
+        return Err(format!("path looks like an option: {raw}"));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err(format!("path must be relative to the project: {raw}"));
+    }
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                if part == std::ffi::OsStr::new(".git") {
+                    return Err("refusing to touch .git".into());
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return Err(format!("path escapes the project: {raw}")),
+        }
+    }
+    Ok(raw.to_string())
+}
+
+fn validate_remote(value: &str) -> Result<(), String> {
+    if value.starts_with('-') {
+        return Err("remote must not start with a dash".into());
+    }
+    if value.contains("::") {
+        return Err("git remote helpers are not allowed; use a name or an https/ssh URL".into());
+    }
+    if value.len() > 2048 {
+        return Err("remote is too long".into());
+    }
+    let allowed = value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || "._/@:~+-%".contains(ch));
+    if !allowed {
+        return Err(format!("remote contains unsupported characters: {value}"));
+    }
+    Ok(())
+}
+
+fn validate_branch(value: &str) -> Result<(), String> {
+    if value.starts_with('-') {
+        return Err("branch must not start with a dash".into());
+    }
+    if value.len() > 255 {
+        return Err("branch name is too long".into());
+    }
+    if value.contains("..") {
+        return Err("branch name must not contain `..`".into());
+    }
+    if value.starts_with('/') || value.ends_with('/') || value.ends_with('.') {
+        return Err("branch name has an invalid start or end".into());
+    }
+    let allowed = value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || "._/-".contains(ch));
+    if !allowed {
+        return Err(format!("branch name contains unsupported characters: {value}"));
+    }
+    Ok(())
+}
+
+fn quote(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "._/-=:@".contains(ch));
+    if plain {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn render_command(step: &CommandSpec) -> String {
+    let mut out = quote(&step.program);
+    for arg in &step.args {
+        out.push(' ');
+        out.push_str(&quote(arg));
+    }
+    out
+}
+
+/// Run an approved action. Audit is written here so the outcome travels with it.
+pub async fn run_action(plan: ActionPlan) -> String {
+    use std::process::Stdio;
+
+    let mut report = String::new();
+    let mut failed = false;
+
+    for step in &plan.steps {
+        report.push_str(&format!("$ {}\n", render_command(step)));
+        let mut command = tokio::process::Command::new(&step.program);
+        command
+            .args(&step.args)
+            .current_dir(&plan.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_PAGER", "cat")
+            .env("PAGER", "cat")
+            .env("NO_COLOR", "1")
+            .env("TERM", "dumb");
+        if step.program == "git" && std::env::var_os("GIT_SSH_COMMAND").is_none() {
+            command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        }
+
+        let run = command.output();
+        match tokio::time::timeout(std::time::Duration::from_secs(plan.timeout_secs), run).await {
+            Ok(Ok(output)) => {
+                let mut text = String::from_utf8_lossy(&output.stdout).to_string();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if !stderr.trim().is_empty() {
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str(stderr.trim_end());
+                    text.push('\n');
+                }
+                if text.trim().is_empty() {
+                    text.push_str("(no output)\n");
+                }
+                report.push_str(&text);
+                if !output.status.success() {
+                    let code = output
+                        .status
+                        .code()
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "signal".into());
+                    report.push_str(&format!("exit status: {code}\n"));
+                    failed = true;
+                    break;
+                }
+            }
+            Ok(Err(why)) => {
+                report.push_str(&format!(
+                    "error: could not run {} ({why})\n",
+                    step.program
+                ));
+                failed = true;
+                break;
+            }
+            Err(_) => {
+                report.push_str(&format!(
+                    "error: timed out after {}s\n",
+                    plan.timeout_secs
+                ));
+                failed = true;
+                break;
+            }
+        }
+    }
+
+    audit_action(&plan, true, if failed { "failed" } else { "ok" });
+    truncate(report.trim_end().to_string())
+}
+
+pub fn audit_action(plan: &ActionPlan, approved: bool, outcome: &str) {
+    let Some(dir) = dirs::data_dir().map(|dir| dir.join("cossi")) else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let entry = serde_json::json!({
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "tool": plan.tool,
+        "detail": plan.detail,
+        "approved": approved,
+        "reason": plan.reason,
+        "result": outcome.chars().take(300).collect::<String>(),
+    });
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("audit.jsonl"))
+    {
+        let _ = writeln!(file, "{entry}");
+    }
+}
+
+/// Run a local read-only git command and return stdout.
+fn git_read(root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .env("NO_COLOR", "1")
+        .output()
+        .map_err(|why| why.to_string())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git failed: {}", stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 const SECRET_NAMES: [&str; 4] = [".env", "id_rsa", "id_ed25519", "credentials"];
@@ -254,6 +967,8 @@ pub fn execute(root: &Path, name: &str, args: &Value) -> String {
         "file.read" => file_read(root, args),
         "dir.list" => dir_list(root, args),
         "search.text" => search_text(root, args),
+        "git.status" => git_status(root),
+        "git.diff" => git_diff(root, args),
         other => Err(format!("unknown tool: {other}")),
     };
 
@@ -422,6 +1137,41 @@ fn search_text(root: &Path, args: &Value) -> Result<String, String> {
     Ok(out)
 }
 
+fn git_status(root: &Path) -> Result<String, String> {
+    let text = git_read(root, &["status", "--short", "--branch"])?;
+    if text.trim().is_empty() {
+        return Ok("clean\n".into());
+    }
+    Ok(text)
+}
+
+fn git_diff(root: &Path, args: &Value) -> Result<String, String> {
+    let staged = args
+        .get("staged")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let mut command = vec!["diff".to_string()];
+    if staged {
+        command.push("--staged".into());
+    }
+    if let Some(path) = path {
+        command.push("--".into());
+        command.push(validate_rel_path(path)?);
+    }
+    let refs: Vec<&str> = command.iter().map(String::as_str).collect();
+    let text = git_read(root, &refs)?;
+    if text.trim().is_empty() {
+        return Ok("no changes\n".into());
+    }
+    Ok(text)
+}
+
 fn matches_glob(pattern: &str, value: &str) -> bool {
     let pattern = pattern.trim();
     if pattern.is_empty() {
@@ -458,4 +1208,190 @@ fn matches_glob(pattern: &str, value: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "cossi-{tag}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn splits_quoted_command_lines() {
+        let argv = split_command("git commit -m 'hello world' --amend").unwrap();
+        assert_eq!(argv, vec!["git", "commit", "-m", "hello world", "--amend"]);
+
+        let argv = split_command(r#"sh -c "echo hi""#).unwrap();
+        assert_eq!(argv, vec!["sh", "-c", "echo hi"]);
+    }
+
+    #[test]
+    fn rejects_shell_operators_and_substitution() {
+        assert!(split_command("ls; rm -rf /").is_err());
+        assert!(split_command("ls | wc -l").is_err());
+        assert!(split_command("echo $(whoami)").is_err());
+        assert!(split_command("echo 'unterminated").is_err());
+    }
+
+    #[test]
+    fn rejects_paths_that_escape_the_project() {
+        assert!(validate_rel_path("../secret").is_err());
+        assert!(validate_rel_path("/etc/passwd").is_err());
+        assert!(validate_rel_path(".git/config").is_err());
+        assert!(validate_rel_path("-rf").is_err());
+        assert_eq!(validate_rel_path("src/app.rs").unwrap(), "src/app.rs");
+    }
+
+    #[test]
+    fn exec_preview_is_exact() {
+        let root = temp_dir("exec");
+        let args = serde_json::json!({
+            "argv": ["cargo", "test", "--all"],
+            "timeout_secs": 9999,
+            "reason": "run tests"
+        });
+        let plan = prepare_action(&root, "shell.exec", &args).unwrap();
+        assert_eq!(plan.timeout_secs, 600);
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].program, "cargo");
+        assert_eq!(plan.steps[0].args, vec!["test", "--all"]);
+        assert!(plan.detail.contains("$ cargo test --all"));
+        assert!(plan.detail.contains("timeout: 600s"));
+
+        let bad = serde_json::json!({"command": "ls; whoami"});
+        assert!(prepare_action(&root, "shell.exec", &bad).is_err());
+    }
+
+    #[test]
+    fn commit_and_push_preview_resolves_branch() {
+        let root = temp_dir("preview");
+        git(&root, &["init", "-b", "master"]);
+        git(&root, &["config", "user.name", "Test"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+        git(&root, &["add", "a.txt"]);
+        git(&root, &["commit", "-m", "seed"]);
+
+        let plan = prepare_action(
+            &root,
+            "git.commit",
+            &serde_json::json!({"message": "second", "paths": ["a.txt"]}),
+        )
+        .unwrap();
+        assert_eq!(plan.steps.len(), 2);
+        assert_eq!(plan.steps[0].args[0], "add");
+        assert_eq!(plan.steps[1].args, vec!["commit", "-m", "second"]);
+
+        let plan = prepare_action(
+            &root,
+            "git.push",
+            &serde_json::json!({"remote": "origin"}),
+        )
+        .unwrap();
+        assert_eq!(plan.steps[0].args, vec!["push", "origin", "master"]);
+        assert!(plan.detail.contains("credential prompts are disabled"));
+
+        assert!(prepare_action(&root, "git.push", &serde_json::json!({})).is_err());
+        assert!(
+            prepare_action(
+                &root,
+                "git.push",
+                &serde_json::json!({"remote": "ext::sh -c id"})
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn runs_approved_command_and_captures_output() {
+        let root = temp_dir("run");
+        let plan = prepare_action(
+            &root,
+            "shell.exec",
+            &serde_json::json!({"argv": ["sh", "-c", "echo out; echo err >&2; exit 3"]}),
+        )
+        .unwrap();
+        let result = run_action(plan).await;
+        assert!(result.contains("$ sh -c 'echo out; echo err >&2; exit 3'"));
+        assert!(result.contains("out"));
+        assert!(result.contains("err"));
+        assert!(result.contains("exit status: 3"));
+    }
+
+    #[tokio::test]
+    async fn add_commit_push_against_a_bare_remote() {
+        let base = temp_dir("push");
+        let work = base.join("work");
+        let remote = base.join("remote.git");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let status = Command::new("git")
+            .args(["init", "--bare", "-b", "master"])
+            .arg(&remote)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        git(&work, &["init", "-b", "master"]);
+        git(&work, &["config", "user.name", "Test"]);
+        git(&work, &["config", "user.email", "test@example.com"]);
+        std::fs::write(work.join("a.txt"), "hello\n").unwrap();
+
+        let add = prepare_action(
+            &work,
+            "git.add",
+            &serde_json::json!({"paths": ["a.txt"]}),
+        )
+        .unwrap();
+        let out = run_action(add).await;
+        assert!(out.starts_with("$ git add -- a.txt"), "{out}");
+
+        let commit = prepare_action(
+            &work,
+            "git.commit",
+            &serde_json::json!({"message": "first"}),
+        )
+        .unwrap();
+        let out = run_action(commit).await;
+        assert!(out.contains("first"), "{out}");
+
+        let push = prepare_action(
+            &work,
+            "git.push",
+            &serde_json::json!({
+                "remote": remote.to_string_lossy(),
+                "branch": "master",
+                "set_upstream": true
+            }),
+        )
+        .unwrap();
+        let out = run_action(push).await;
+        assert!(!out.contains("exit status"), "{out}");
+
+        let check = Command::new("git")
+            .arg("-C")
+            .arg(&remote)
+            .args(["rev-parse", "--verify", "master"])
+            .status()
+            .unwrap();
+        assert!(check.success(), "remote has no master branch");
+    }
 }

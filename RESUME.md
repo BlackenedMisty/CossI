@@ -1,6 +1,6 @@
 # CossI — resume notes
 
-Last commit when this was written: `51f3177`.
+Last commit when this was written: `f5cb625`.
 Session ended at the user's request (power). Nothing is half-edited: `cargo build` is clean and the app runs.
 
 **Build is warning-free** (21 rustc warnings and 2 unused-dependency warnings cleaned; `anyhow` and `grep` removed).
@@ -32,8 +32,8 @@ cossi toggle                      # restore a hidden window
 - Tabs: code + image tabs, dirty state, close protection, restore on launch; `Ctrl+W/Tab/1-9`
 - Go-to-line (`Ctrl+G`), find & replace (`Ctrl+F`), live Ln/Col
 - Chat: per-project history in SQLite, `@` file autocomplete, attach selection, streaming, markdown, lane/model pickers
-- Tools: `file.read`, `dir.list`, `search.text`, `rag.search`, `file.write`, `file.patch` + native tool calls, 5-round cap
-- Write gates: unified diff modal, Apply/Deny, atomic write, `audit.jsonl`
+- Tools: `file.read`, `dir.list`, `search.text`, `git.status`, `git.diff`, `rag.search`, `file.write`, `file.patch`, `shell.exec`, `git.add`, `git.commit`, `git.push` + native tool calls, 5-round cap
+- Approval gates: unified diff modal for writes; exact-argv preview for exec/git; Apply/Run vs Deny; `audit.jsonl` records both
 - RAG: per-project index, hybrid cosine + keyword, `rag.search`; embeddings on GPU with `num_ctx: 512` (0.03 GB, coexists with chat)
 - Voice TTS: Kokoro via local worker (CPU), speaker/stop, auto-speak, voice + speed, `cossi say`
 - Voice STT: cpal capture → Whisper backend socket, silence gate, in-app mic toggle
@@ -47,7 +47,9 @@ cossi toggle                      # restore a hidden window
    and write tools are disabled unless its policy is "write".
 2. ~~**Image panel**~~ — done: fit / 100 % / zoom in-out (10 %–800 %), scrollable at zoom, dimensions from the PNG/JPEG header.
 3. ~~**Explorer file ops**~~ — done: new file, new folder, rename, delete (with confirm) from the explorer header; path-contained to the project root.
-4. **Exec + git tools** behind the existing gate pattern (`shell.exec`, `git.add/commit`) — not done.
+4. ~~**Exec + git tools**~~ — done: `shell.exec` (argv or quoted command line, no shell operators, cwd/timeout, kill on timeout),
+   `git.status`/`git.diff` read-only, `git.add`, `git.commit`, `git.push` (never prompts for credentials; fails fast).
+   All mutating actions show the exact command, require approval, and are audited. 7 unit/integration tests in `src/tools.rs`.
 5. Editor clipboard (Ctrl+C/V/X) — needs iced clipboard or `window_clipboard`.
 6. Terminal/docs tabs, tray, packaging.
 
@@ -66,6 +68,8 @@ cossi toggle                      # restore a hidden window
 - `~/.config/super-stt/daemon.toml` is rewritten by the daemon on start; keep `[transcription] enabled=true, preferred_model/source` in it.
 - The Runtime page's Unload/5-min path is implemented and the API unload was verified directly; the GUI button click wasn't re-confirmed before shutdown.
 - Editor has no clipboard shortcuts yet.
+- `git.push` is only available when a remote exists; this repo has none, so add one (`git remote add origin …`) or pass a URL.
+- Git push disables credential prompts and uses `ssh -o BatchMode=yes`, so SSH keys must be agent-loaded/passphrase-free.
 
 ## Where to start next session
 
